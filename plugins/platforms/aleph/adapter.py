@@ -389,6 +389,9 @@ class AlephAdapter(BasePlatformAdapter):
         # What the handshakes may consult before anyone is authenticated: memory only.
         self._device_keys: dict[bytes, Device] = {}
         self._pending: Optional[tuple[bytes, float]] = None
+        # Counts in-process changes to the devices and the pairing, so a device check whose read
+        # started before one never puts back what it replaced.
+        self._local_changes = 0
         self._tickets: Optional[TicketBook] = None
         # The agent's profile (name, avatar and its clips), loaded at connect; only the aleph tools
         # change it.
@@ -571,13 +574,20 @@ class AlephAdapter(BasePlatformAdapter):
         pending = self._pending
         return pending if pending is not None and pending[1] > time.time() else None
 
-    async def _reload_devices(self) -> None:
+    async def _reload_devices(self) -> bool:
+        """Read the devices and the pairing from the database; False when an in-process change
+        landed during the read, which then stands until the next check."""
         store = self._store
         if store is None:
-            return
+            return False
+        changes = self._local_changes
         devices = await asyncio.to_thread(store.devices)
+        pending = await asyncio.to_thread(store.pending_pairing)
+        if changes != self._local_changes:
+            return False
         self._device_keys = {device.public_key: device for device in devices}
-        self._pending = await asyncio.to_thread(store.pending_pairing)
+        self._pending = pending
+        return True
 
     async def complete_pairing(self, secret: bytes, public_key: bytes, *, name: str,
                                model: str) -> Optional[dict[str, Any]]:
@@ -590,6 +600,7 @@ class AlephAdapter(BasePlatformAdapter):
             return None
         self._pending = None
         self._device_keys[device.public_key] = device
+        self._local_changes += 1
         logger.info("Aleph: paired %s (%s, %s)", device.name, device.model or "unknown model", device.id)
         message_id = str(uuid.uuid4())
         text = f"New device paired: {device.name}"
@@ -609,8 +620,7 @@ class AlephAdapter(BasePlatformAdapter):
                 server = self._server
                 if server is None or self._store is None:
                     return
-                await self._reload_devices()
-                if server.connections:
+                if await self._reload_devices() and server.connections:
                     await server.close_devices({device.id for device in self._device_keys.values()})
             except asyncio.CancelledError:
                 raise
