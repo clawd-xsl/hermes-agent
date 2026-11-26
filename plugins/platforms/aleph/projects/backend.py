@@ -158,7 +158,7 @@ class SessionSpec:
     plan: bool
     resume: Optional[str] = None  # the backend's own session id, to resume
     instructions: str = ""  # added to the backend's own system prompt
-    mcp: Optional[McpServer] = None  # the coordination tools (``tag.SERVER``)
+    mcp: Optional[McpServer] = None  # the coordination tools (``coordination.SERVER``)
     # The project's shared memory: outside its folder, yet the agent writes there without asking.
     memory: Optional[str] = None
     # Where Claude Code's Stop hook (``child.py stop``, the path in ``child.STOP_ENV``) writes what the

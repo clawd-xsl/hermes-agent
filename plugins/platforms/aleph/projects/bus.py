@@ -2,8 +2,9 @@
 
 Every session's agent gets one MCP server, ``child.py pipe``, which only carries bytes to a Unix
 socket here; the bus answers MCP itself (``initialize``, ``tools/list``, ``tools/call``). The token a
-session's process is started with says who calls, and so which role's tools it has (``tag.TOOLS``);
-arguments are checked again here against the tool's schema, whatever the agent's side checked.
+session's process is started with says who calls, and so which role's tools it has
+(``coordination.TOOLS``); arguments are checked again here against the tool's schema, whatever the
+agent's side checked.
 
 What one session sends another goes through the journal (``deliveries``) first, and is handed over
 by one task per target, in order: ``message_thread`` steers the thread's running turn or starts one,
@@ -28,7 +29,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 
-from plugins.platforms.aleph.projects import child, tag
+from plugins.platforms.aleph.projects import child, coordination
 from plugins.platforms.aleph.projects.backend import McpServer
 from plugins.platforms.aleph.projects.store import Delivery, JournalError
 from plugins.platforms.aleph.server import RpcError
@@ -66,7 +67,7 @@ class Caller:
 
     @property
     def role(self) -> str:
-        return tag.role(self.top_level)
+        return coordination.role(self.top_level)
 
 
 def _check(tools: tuple[dict[str, Any], ...], name: Any, arguments: Any) -> dict[str, Any]:
@@ -169,8 +170,8 @@ class Bus:
     def server(self, token: str) -> McpServer:
         """The MCP server a session's process runs, as its backend starts it."""
         caller = self._tokens[token]
-        return McpServer(tag.SERVER, sys.executable, ("-I", CHILD, "pipe", str(self.path)), {child.TOKEN_ENV: token},
-                         tuple(tool["name"] for tool in tag.TOOLS[caller.role]))
+        return McpServer(coordination.SERVER, sys.executable, ("-I", CHILD, "pipe", str(self.path)),
+                         {child.TOKEN_ENV: token}, tuple(tool["name"] for tool in coordination.TOOLS[caller.role]))
 
     # ── MCP ────────────────────────────────────────────────────────────────────────────────────
 
@@ -229,12 +230,12 @@ class Bus:
             asked = params.get("protocolVersion") if isinstance(params, dict) else None
             result = {"protocolVersion": asked if asked in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0],
                       "capabilities": {"tools": {"listChanged": False}},
-                      "serverInfo": {"name": tag.SERVER, "version": "1"},
-                      "instructions": tag.mcp_instructions(caller.role)}
+                      "serverInfo": {"name": coordination.SERVER, "version": "1"},
+                      "instructions": coordination.mcp_instructions(caller.role)}
         elif method == "ping":
             result = {}
         elif method == "tools/list":
-            result = {"tools": list(tag.TOOLS[caller.role])}
+            result = {"tools": list(coordination.TOOLS[caller.role])}
         else:
             return {"id": message["id"], "error": {"code": -32601, "message": f"Method not found: {method}"}}
         return {"id": message["id"], "result": result}
@@ -243,8 +244,8 @@ class Bus:
         params = params if isinstance(params, dict) else {}
         try:
             name = params.get("name")
-            arguments = _check(tag.TOOLS[caller.role], name, params.get("arguments", {}))
-            if name == tag.OPEN_THREAD:
+            arguments = _check(coordination.TOOLS[caller.role], name, params.get("arguments", {}))
+            if name == coordination.OPEN_THREAD:
                 result = await self._open_thread(caller, arguments)
             elif name == "message_thread":
                 result = await self._message_thread(caller, arguments)
@@ -432,7 +433,7 @@ class Bus:
 
     async def _prompt(self, delivery: Delivery) -> str:
         if delivery.kind != "report":
-            return tag.top_message_prompt(delivery.text)
+            return coordination.top_message_prompt(delivery.text)
         source = await asyncio.to_thread(self._tables.thread, delivery.source)
         name = (source.payload.get("name") if source is not None else None) or delivery.source
-        return tag.report_prompt(name, delivery.text)
+        return coordination.report_prompt(name, delivery.text)

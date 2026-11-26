@@ -14,7 +14,7 @@ import pytest
 import pytest_asyncio
 
 from plugins.platforms.aleph.projects.backend import Ask, Call, Item, TurnEnd
-from plugins.platforms.aleph.projects.tag import SERVER
+from plugins.platforms.aleph.projects.coordination import SERVER
 from tests.gateway.aleph_backend import open_thread, project_adapter, until
 
 PROJECT = "C41A0000-0000-4000-8000-000000000001"
