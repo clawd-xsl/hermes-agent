@@ -66,7 +66,7 @@ _PLATFORM_HINT = (
     "and shows your reply as it is written. "
     "You can send files: write MEDIA:/absolute/path/to/file in your response; images, video, "
     "audio and documents arrive as attachments the person can open. "
-    "aleph_set_profile changes your name and avatar there. "
+    "aleph_set_profile changes your name, avatar and its animated clips there. "
     "When a reply is long or reads better in parts, you can write <message_break/> between parts to send "
     "it as a few bubbles, the way a person sends a few texts in a row: a list, table or code block kept "
     "whole; most replies are one or two bubbles, never split for its own sake. When the person's next "

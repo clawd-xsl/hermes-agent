@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+from pathlib import Path
 
 import httpx
 import jsonschema
@@ -32,6 +33,8 @@ async def adapter(tmp_path, monkeypatch):
     instance.device, instance.keys = pair_device(instance)
     # The tools find the adapter the way they do in the gateway; here it is the test's.
     monkeypatch.setattr(aleph_tools, "_live", lambda: (None, instance))
+    import hermes_cli.tools_config
+    monkeypatch.setattr(hermes_cli.tools_config, "_get_platform_tools", lambda config, platform: set())
     yield instance
     await instance.disconnect()
 
@@ -119,8 +122,7 @@ def test_names():
 # ── avatar sources ───────────────────────────────────────────────────────────────────────────
 
 
-def test_local_sources(tmp_path, monkeypatch):
-    from plugins.platforms.aleph import profile
+def test_local_sources(tmp_path):
     path = tmp_path / "a.png"
     path.write_bytes(b"data")
     assert read_local(str(path)) == b"data"
@@ -128,9 +130,8 @@ def test_local_sources(tmp_path, monkeypatch):
                       (str(tmp_path), "not a file")):
         with pytest.raises(ProfileError, match=hint):
             read_local(bad)
-    monkeypatch.setattr(profile, "MAX_AVATAR_SOURCE_BYTES", 3)
-    with pytest.raises(ProfileError, match="20 MB"):
-        read_local(str(path))
+    with pytest.raises(ProfileError, match="the limit is"):
+        read_local(str(path), limit=3)
 
 
 def _client(handler):
@@ -139,7 +140,6 @@ def _client(handler):
 
 @pytest.mark.asyncio
 async def test_url_sources_are_https_only_and_capped(monkeypatch):
-    from plugins.platforms.aleph import profile
     import tools.url_safety
     monkeypatch.setattr(tools.url_safety, "is_safe_url", lambda url: "internal" not in url)
     png = _image()
@@ -167,9 +167,8 @@ async def test_url_sources_are_https_only_and_capped(monkeypatch):
     for url, hint in cases:
         with pytest.raises(ProfileError, match=hint):
             await fetch_https(url, client_factory=_client(handler))
-    monkeypatch.setattr(profile, "MAX_AVATAR_SOURCE_BYTES", 10)
-    with pytest.raises(ProfileError, match="20 MB"):
-        await fetch_https("https://cdn.example.com/big", client_factory=_client(handler))
+    with pytest.raises(ProfileError, match="over the"):
+        await fetch_https("https://cdn.example.com/big", limit=10, client_factory=_client(handler))
 
     def broken(request):
         raise httpx.ConnectTimeout("too slow")
@@ -243,13 +242,14 @@ def test_huge_images_are_refused_before_decoding(monkeypatch):
 @pytest.mark.asyncio
 async def test_default_profile_and_hello(adapter):
     result = await _get()
-    assert result["structuredContent"] == {"name": "Aleph", "avatar": None}
+    assert result["structuredContent"] == {"name": "Aleph", "avatar": None, "avatar_clips": [],
+                                           "video_generation": "not_configured"}
     assert "Aleph" in result["content"][0]["text"]
     phone = await connect(adapter, adapter.keys)
     try:
         answer, _ = await phone.hello()
         agent = answer["result"]["agent"]
-        assert agent["name"] == "Aleph" and agent["avatar"] is None
+        assert agent["name"] == "Aleph" and agent["avatar"] is None and agent["avatar_clips"] == {}
     finally:
         await phone.close()
 
@@ -260,7 +260,8 @@ async def test_renaming_logs_one_event_and_reaches_hello_and_pairing(adapter):
     try:
         await phone.hello()
         result = await _set(name="  Iris ")
-        assert result["structuredContent"] == {"name": "Iris", "avatar": None, "changed": ["name"]}
+        assert result["structuredContent"] == {"name": "Iris", "avatar": None, "avatar_clips": [],
+                                               "video_generation": "not_configured", "changed": ["name"]}
         event = (await phone.logged())["params"]
         assert event["type"] == "agent.profile"
         assert event["payload"]["name"] == "Iris" and event["payload"]["avatar"] is None
@@ -296,15 +297,16 @@ async def test_an_avatar_is_stored_encrypted_downloadable_and_survives_a_restart
         assert result["structuredContent"]["changed"] == ["avatar"]
         avatar_info = result["structuredContent"]["avatar"]
         assert (avatar_info["width"], avatar_info["height"]) == (512, 512) and avatar_info["updated_at"]
+        copy = Path(avatar_info["path"])  # a plain copy the agent can read or hand to its tools
+        assert copy.is_absolute() and _open(copy.read_bytes()).size == (512, 512)
         payload = (await phone.logged())["params"]["payload"]
         avatar = payload["avatar"]
         assert payload["changed"] == ["avatar"]
         assert {k: avatar[k] for k in ("name", "mime", "kind", "width", "height")} == {
             "name": "avatar.jpg", "mime": "image/jpeg", "kind": "image", "width": 512, "height": 512}
         jpeg = await phone.download(adapter, avatar)
-        assert _open(jpeg).size == (512, 512) and len(jpeg) == avatar["size"]
+        assert _open(jpeg).size == (512, 512) and len(jpeg) == avatar["size"] and copy.read_bytes() == jpeg
         stored = adapter.store.file(avatar["id"])
-        from pathlib import Path
         assert b"JFIF" not in Path(stored.path).read_bytes()  # ciphertext at rest
         # The same picture again changes nothing and keeps the id.
         same = await _set(avatar=str(source))
@@ -312,7 +314,9 @@ async def test_an_avatar_is_stored_encrypted_downloadable_and_survives_a_restart
     finally:
         await phone.close()
     await adapter.disconnect()
+    copy.unlink()
     assert await adapter.connect()
+    assert copy.read_bytes() == jpeg  # made again from the stored file
     phone = await connect(adapter, adapter.keys)
     try:
         answer, _ = await phone.hello()
@@ -340,10 +344,11 @@ async def test_a_new_avatar_gets_a_new_id_and_reset_goes_back_to_the_default(ada
         await phone.hello()
         assert (await phone.call("file.ticket", {"id": old_id}))["error"]["code"] == -32602
         result = await _set(reset_avatar=True)
-        assert result["structuredContent"] == {"name": "Iris", "avatar": None, "changed": ["avatar"]}
+        assert result["structuredContent"] == {"name": "Iris", "avatar": None, "avatar_clips": [],
+                                               "video_generation": "not_configured", "changed": ["avatar"]}
         payload = (await phone.logged())["params"]["payload"]
         assert payload["avatar"] is None and payload["changed"] == ["avatar"]
-        assert adapter.store.file(new_id) is None
+        assert adapter.store.file(new_id) is None and not (adapter.state_dir / "avatar.jpg").exists()
         assert (await _set(reset_avatar=True))["structuredContent"]["changed"] == []
     finally:
         await phone.close()
@@ -357,7 +362,7 @@ async def test_errors_change_nothing(adapter, tmp_path):
     junk.write_bytes(b"not an image")
     latest = adapter.store.latest()
     cases = (({}, "Nothing to change"), ({"reset_avatar": False}, "Nothing to change"),
-             ({"avatar": str(good), "reset_avatar": True}, "not both"), ({"name": ""}, "empty"),
+             ({"avatar": str(good), "reset_avatar": True}, "not with avatar"), ({"name": ""}, "empty"),
              ({"name": "x" * 40}, "limit is 32"), ({"name": "Iris", "avatar": str(junk)}, "not a readable image"),
              ({"avatar": "relative.png"}, "not absolute"), ({"avatar": "http://example.com/a.png"}, "https"),
              ({"nickname": "x"}, "Unknown argument"), ({"reset_avatar": "yes"}, "true or false"))
@@ -366,7 +371,8 @@ async def test_errors_change_nothing(adapter, tmp_path):
         assert result["isError"] is True, args
         assert hint in result["content"][0]["text"], (args, result)
     assert adapter.store.latest() == latest
-    assert (await _get())["structuredContent"] == {"name": "Aleph", "avatar": None}
+    assert (await _get())["structuredContent"] == {"name": "Aleph", "avatar": None, "avatar_clips": [],
+                                                   "video_generation": "not_configured"}
 
 
 @pytest.mark.asyncio

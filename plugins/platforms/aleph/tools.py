@@ -13,11 +13,13 @@ adapter is connected (``check_fn``), and run on the gateway's loop.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from typing import Any, Optional
 
-from plugins.platforms.aleph.profile import AVATAR_SIDE, MAX_NAME_CHARS, ProfileError, clean_name, load_avatar
+from plugins.platforms.aleph.profile import (CLIP_NAMES, MAX_NAME_CHARS, ProfileError, clean_name, load_avatar,
+                                             load_clip)
 
 logger = logging.getLogger(__name__)
 
@@ -30,24 +32,32 @@ _AVATAR_INFO = {
         "width": {"type": "integer", "description": "Pixels."},
         "height": {"type": "integer", "description": "Pixels."},
         "updated_at": {"type": "string", "description": "When it was set, ISO 8601."},
+        "path": {"type": "string", "description": "A copy of the still on this machine, as a JPEG."},
     },
-    "required": ["width", "height", "updated_at"],
+    "required": ["width", "height", "updated_at", "path"],
     "additionalProperties": False,
 }
+_CLIPS_INFO = {"type": "array", "items": {"type": "string", "enum": list(CLIP_NAMES)},
+               "description": "The names of the animated clips that are set."}
+_VIDEO_GENERATION = {"type": "string", "enum": ["available", "not_configured"],
+                     "description": "Whether video_generate can run on this machine."}
 
 GET_PROFILE = {
     "name": "aleph_get_profile",
     "title": "Get your Aleph profile",
     "description": (
-        "Read your own name and avatar as the person sees them in the Aleph app (their iOS app for "
-        "talking to you). Use it before changing your profile, or when the person asks what you are "
-        "called there or whether you have a picture. avatar is null when you have none and the app "
-        "draws its default mark."),
+        "Read your own name and avatar as the person sees them in the Aleph app. avatar is null when you "
+        "have none and the app draws its default mark; its path is a copy of the still you can read or pass "
+        "to other tools. avatar_clips lists the animated clips you have set. "
+        "video_generation says whether the video_generate tool can run on this machine: \"available\", or "
+        "\"not_configured\" when no video provider is selected in Hermes (the person can select one in "
+        "Hermes's tools setup)."),
     "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     "outputSchema": {
         "type": "object",
-        "properties": {"name": {"type": "string"}, "avatar": _AVATAR_INFO},
-        "required": ["name", "avatar"],
+        "properties": {"name": {"type": "string"}, "avatar": _AVATAR_INFO, "avatar_clips": _CLIPS_INFO,
+                       "video_generation": _VIDEO_GENERATION},
+        "required": ["name", "avatar", "avatar_clips", "video_generation"],
         "additionalProperties": False,
     },
     "annotations": {"readOnlyHint": True, "openWorldHint": False},
@@ -57,23 +67,36 @@ SET_PROFILE = {
     "name": "aleph_set_profile",
     "title": "Change your Aleph name or avatar",
     "description": (
-        "Change your own name, avatar, or both in the Aleph app. Only you can change them: the app has "
-        "no editor, so when the person asks for a new name or picture, use this tool, not Hermes's "
-        "config. Every device shows the change at once, with a note in the conversation.\n"
+        "Change your own name, avatar, or both in the Aleph app. Only you can change them: the app has no "
+        "editor. Every device shows the change at once.\n"
         f"- name: 1 to {MAX_NAME_CHARS} characters, one line.\n"
-        "- avatar: an absolute file path on this machine or an https URL, to a PNG, JPEG, HEIC, WebP or "
-        "GIF image (first frame) of at most 20 MB. A picture made with an image tool works: pass the "
-        "path or URL it returned. The image is turned upright, cropped to its centered square and "
-        f"scaled down to {AVATAR_SIDE} pixels, so prefer a square picture with the subject centered.\n"
-        "- reset_avatar: true goes back to the app's default mark. Do not combine it with avatar.\n"
-        "Give at least one. Setting what is already there changes nothing (changed is empty). On an "
-        "error (isError true) nothing was changed: fix what the message says and call again."),
+        "- avatar: the still picture. An absolute file path on this machine or an https URL, to a PNG, "
+        "JPEG, HEIC, WebP, GIF or video (first frame) of at most 20 MB. It is turned upright, cropped to "
+        "its centered square and scaled down to 512 pixels. A new avatar removes all clips.\n"
+        "- avatar_clips: short silent loops of your avatar that the app plays in place of the still. idle "
+        "plays on your page in the app; working plays at the top of the chat while you are working on a "
+        "reply. Either may be missing: the app then shows the still. Each value is an absolute path or "
+        "https URL to a GIF, animated WebP, MP4, MOV or WebM of at most 50 MB, or null to remove that clip. "
+        "A clip is cropped to its centered square, scaled to 512 pixels, cut to its first 4 seconds and "
+        "made silent; unless it already ends where it starts, it is played forward then backward so it "
+        "loops. A clip can come from a file the person sent, or from video_generate with your avatar as "
+        "the starting image when video_generation is \"available\" (see aleph_get_profile). Clips need an "
+        "avatar: set one first or in the same call.\n"
+        "- reset_avatar: true goes back to the app's default mark and removes all clips. Not together with "
+        "avatar or avatar_clips.\n"
+        "Give at least one. On an error (isError true) nothing was changed."),
     "inputSchema": {
         "type": "object",
         "properties": {
             "name": {"type": "string", "description": f"Your new name, 1 to {MAX_NAME_CHARS} characters, one line."},
             "avatar": {"type": "string",
                        "description": "Absolute path or https URL of the new avatar image."},
+            "avatar_clips": {
+                "type": "object",
+                "description": "Clips by name: an absolute path or https URL each, or null to remove it.",
+                "properties": {name: {"type": ["string", "null"]} for name in CLIP_NAMES},
+                "additionalProperties": False,
+            },
             "reset_avatar": {"type": "boolean", "description": "true to go back to the default avatar."},
         },
         "additionalProperties": False,
@@ -83,10 +106,12 @@ SET_PROFILE = {
         "properties": {
             "name": {"type": "string"},
             "avatar": _AVATAR_INFO,
-            "changed": {"type": "array", "items": {"type": "string", "enum": ["name", "avatar"]},
+            "avatar_clips": _CLIPS_INFO,
+            "video_generation": _VIDEO_GENERATION,
+            "changed": {"type": "array", "items": {"type": "string", "enum": ["name", "avatar", "avatar_clips"]},
                         "description": "What actually changed; empty when everything was already so."},
         },
-        "required": ["name", "avatar", "changed"],
+        "required": ["name", "avatar", "avatar_clips", "video_generation", "changed"],
         "additionalProperties": False,
     },
     "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
@@ -218,7 +243,27 @@ def _describe(profile: dict[str, Any]) -> str:
     avatar = profile["avatar"]
     picture = (f"an avatar ({avatar['width']}x{avatar['height']}, set {avatar['updated_at']})" if avatar
                else "no avatar (the app shows its default mark)")
-    return f"Your name in Aleph is {profile['name']!r}, with {picture}."
+    clips = profile["avatar_clips"]
+    animated = f"clips: {', '.join(clips)}" if clips else "no clips"
+    return (f"Your name in Aleph is {profile['name']!r}, with {picture} and {animated}. "
+            f"video_generate is {profile['video_generation'].replace('_', ' ')} here.")
+
+
+def video_generation() -> str:
+    """"available" when a video_generate call would run in an Aleph session: the video_gen toolset is
+    enabled for Aleph, and a provider is selected (or is the only one set up) and reports itself
+    available. Plugins are discovered once per process, not on every call."""
+    from agent import video_gen_registry
+    from agent.provider_registry import is_available_safe
+    from hermes_cli.config import load_config_readonly
+    from hermes_cli.plugins import _ensure_plugins_discovered
+    from hermes_cli.tools_config import _get_platform_tools
+    if "video_gen" not in _get_platform_tools(load_config_readonly(), "aleph"):
+        return "not_configured"
+    _ensure_plugins_discovered()
+    provider = video_gen_registry.get_active_provider()
+    available = provider is not None and is_available_safe(provider, logger, "video_gen provider %s: %s")
+    return "available" if available else "not_configured"
 
 
 async def get_profile(args: dict[str, Any], **_: Any) -> str:
@@ -228,45 +273,80 @@ async def get_profile(args: dict[str, Any], **_: Any) -> str:
 
     async def read():
         return adapter.profile_view()
-    profile = await _on_gateway(runner, read)
+    profile = {**await _on_gateway(runner, read), "video_generation": await asyncio.to_thread(video_generation)}
     return ok(_describe(profile), profile)
+
+
+def _clip_sources(raw: object) -> dict[str, Optional[str]]:
+    if not isinstance(raw, dict):
+        raise ProfileError("avatar_clips must be an object of clip name to a path, an https URL or null.")
+    unknown = sorted(set(raw) - set(CLIP_NAMES))
+    if unknown:
+        raise ProfileError(f"Unknown clip(s): {', '.join(unknown)}. The clips are {' and '.join(CLIP_NAMES)}.")
+    return raw
+
+
+async def _load_clips(sources: dict[str, Optional[str]]) -> dict[str, Any]:
+    async def one(name: str, source: Optional[str]):
+        if source is None:
+            return None
+        try:
+            return await load_clip(source)
+        except ProfileError as exc:
+            raise ProfileError(f"{name}: {exc}") from exc
+    loaded = await asyncio.gather(*(one(name, source) for name, source in sources.items()))
+    return dict(zip(sources, loaded))
 
 
 async def set_profile(args: dict[str, Any], **_: Any) -> str:
     args = args or {}
-    unknown = sorted(set(args) - {"name", "avatar", "reset_avatar"})
+    unknown = sorted(set(args) - {"name", "avatar", "avatar_clips", "reset_avatar"})
     if unknown:
-        return error(f"Unknown argument(s): {', '.join(unknown)}. Use name, avatar or reset_avatar.")
+        return error(f"Unknown argument(s): {', '.join(unknown)}. Use name, avatar, avatar_clips or reset_avatar.")
     name_arg, avatar_arg, reset = args.get("name"), args.get("avatar"), args.get("reset_avatar")
     if reset is not None and not isinstance(reset, bool):
         return error("reset_avatar must be true or false.")
-    if name_arg is None and avatar_arg is None and not reset:
-        return error("Nothing to change: give name, avatar, or reset_avatar: true.")
-    if avatar_arg is not None and reset:
-        return error("Give either avatar or reset_avatar, not both.")
+    try:
+        clip_sources = _clip_sources(args["avatar_clips"]) if "avatar_clips" in args else {}
+    except ProfileError as exc:
+        return error(f"{exc} Nothing was changed.")
+    if name_arg is None and avatar_arg is None and not clip_sources and not reset:
+        return error("Nothing to change: give name, avatar, avatar_clips, or reset_avatar: true.")
+    if reset and (avatar_arg is not None or clip_sources):
+        return error("reset_avatar goes alone: not with avatar or avatar_clips.")
     runner, adapter = _live()
     if adapter is None:
         return _not_running()
+
+    async def read():
+        return adapter.profile_view()
+    # Before any conversion: a clip takes up to minutes, and without an avatar it would be refused.
+    if any(clip_sources.values()) and avatar_arg is None and (await _on_gateway(runner, read))["avatar"] is None:
+        return error("Clips need an avatar: set one first or in the same call. Nothing was changed.")
     try:
         name: Optional[str] = clean_name(name_arg) if name_arg is not None else None
         avatar = await load_avatar(avatar_arg) if avatar_arg is not None else None
+        clips = await _load_clips(clip_sources)
     except ProfileError as exc:
         return error(f"{exc} Nothing was changed.")
 
     async def apply():
-        return await adapter.update_profile(name=name, avatar=avatar, reset_avatar=bool(reset))
+        return await adapter.update_profile(name=name, avatar=avatar, reset_avatar=bool(reset), clips=clips)
     try:
         result = await _on_gateway(runner, apply)
+    except ProfileError as exc:
+        return error(f"{exc} Nothing was changed.")
     except Exception as exc:
         logger.warning("Aleph: applying a profile change failed", exc_info=True)
         return error(f"The change could not be applied ({exc.__class__.__name__}: {exc}). Nothing was changed.")
     if isinstance(result, dict) and "error" in result and "changed" not in result:
         return error(f"The change could not be applied: {result['error']}. Nothing was changed.")
+    result = {**result, "video_generation": await asyncio.to_thread(video_generation)}
     changed = result["changed"]
     if not changed:
         text = "Nothing changed: that is already your profile. " + _describe(result)
     else:
-        what = " and ".join("name" if c == "name" else "avatar" for c in changed)
+        what = " and ".join(c.replace("avatar_clips", "clips") for c in changed)
         text = f"Changed your {what}; the person sees it now. " + _describe(result)
     return ok(text, result)
 

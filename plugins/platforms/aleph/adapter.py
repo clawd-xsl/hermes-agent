@@ -55,7 +55,7 @@ from gateway.platforms.helpers import MessageDeduplicator
 
 from plugins.platforms.aleph import noise
 from plugins.platforms.aleph import activity, bubbles, reactions, replies
-from plugins.platforms.aleph.profile import DEFAULT_NAME, Avatar
+from plugins.platforms.aleph.profile import AVATAR_SIDE, DEFAULT_NAME, Avatar, Clip, ProfileError
 from plugins.platforms.aleph.files import TicketBook, decrypt_file, encrypt_file, file_url
 from plugins.platforms.aleph.noise import b64url, from_b64url
 from plugins.platforms.aleph.projects.backend import Backend
@@ -390,11 +390,14 @@ class AlephAdapter(BasePlatformAdapter):
         self._device_keys: dict[bytes, Device] = {}
         self._pending: Optional[tuple[bytes, float]] = None
         self._tickets: Optional[TicketBook] = None
-        # The agent's profile (name and avatar), loaded at connect; only the aleph tools change it.
+        # The agent's profile (name, avatar and its clips), loaded at connect; only the aleph tools
+        # change it.
         self._profile_name = AGENT_NAME
         self._avatar: Optional[dict[str, Any]] = None  # the avatar's file description, without a url
         self._avatar_digest = ""
         self._avatar_updated_at = ""
+        # Clip name -> {"file": its file description, without a url, "digest": the MP4's sha256}.
+        self._clips: dict[str, dict[str, Any]] = {}
         self._profile_lock = asyncio.Lock()
         # Activity (protocol "Activity"): the message each chat's turn answers, its open steps (in
         # start order), and the status line they give.
@@ -803,6 +806,7 @@ class AlephAdapter(BasePlatformAdapter):
         if model:
             info["model"] = model
         info["avatar"] = self._avatar_with_link()
+        info["avatar_clips"] = self._clips_with_links()
         return info
 
     # ── the agent's profile ────────────────────────────────────────────────────────────────────
@@ -813,46 +817,72 @@ class AlephAdapter(BasePlatformAdapter):
         avatar_id = await asyncio.to_thread(store.meta, "profile_avatar")
         stored = await asyncio.to_thread(store.file, avatar_id) if avatar_id else None
         if stored is not None and os.path.isfile(stored.path):
+            if not self._avatar_copy.is_file():
+                key = from_b64url(stored.description["key"])
+                jpeg = decrypt_file(key, await asyncio.to_thread(Path(stored.path).read_bytes))
+                await asyncio.to_thread(self._write_avatar_copy, jpeg)
             self._avatar = stored.description
             self._avatar_digest = await asyncio.to_thread(store.meta, "profile_avatar_digest") or ""
             self._avatar_updated_at = await asyncio.to_thread(store.meta, "profile_avatar_updated_at") or ""
         else:
             self._avatar, self._avatar_digest, self._avatar_updated_at = None, "", ""
+        self._clips = {}
+        for name, kept in json.loads(await asyncio.to_thread(store.meta, "profile_clips") or "{}").items():
+            stored = await asyncio.to_thread(store.file, kept["id"])
+            if self._avatar is not None and stored is not None and os.path.isfile(stored.path):
+                self._clips[name] = {"file": stored.description, "digest": kept["digest"]}
+
+    @property
+    def _avatar_copy(self) -> Path:
+        """The still in plain JPEG, for the agent to read or hand to its tools (the stored file is
+        encrypted)."""
+        return self.state_dir / "avatar.jpg"
+
+    def _write_avatar_copy(self, jpeg: bytes) -> None:
+        partial = self._avatar_copy.with_suffix(".partial")
+        partial.write_bytes(jpeg)
+        os.replace(partial, self._avatar_copy)  # a reader never sees half a picture
 
     def _avatar_with_link(self) -> Optional[dict[str, Any]]:
         return self._with_links([self._avatar])[0] if self._avatar is not None else None
+
+    def _clips_with_links(self) -> dict[str, dict[str, Any]]:
+        names = sorted(self._clips)
+        return dict(zip(names, self._with_links([self._clips[name]["file"] for name in names])))
 
     def profile_view(self) -> dict[str, Any]:
         """What the agent sees of its profile (``aleph_get_profile``)."""
         avatar = None
         if self._avatar is not None:
             avatar = {"width": self._avatar.get("width"), "height": self._avatar.get("height"),
-                      "updated_at": self._avatar_updated_at}
-        return {"name": self._profile_name, "avatar": avatar}
+                      "updated_at": self._avatar_updated_at, "path": str(self._avatar_copy)}
+        return {"name": self._profile_name, "avatar": avatar, "avatar_clips": sorted(self._clips)}
 
     async def update_profile(self, *, name: Optional[str] = None, avatar: Optional[Avatar] = None,
-                             reset_avatar: bool = False) -> dict[str, Any]:
+                             reset_avatar: bool = False,
+                             clips: Optional[dict[str, Optional[Clip]]] = None) -> dict[str, Any]:
         """Apply a validated change (on the gateway's loop) and log ``agent.profile`` if anything
-        changed. Returns the profile view plus ``changed``."""
+        changed. Returns the profile view plus ``changed``. ``clips`` maps a clip's name to its new
+        form, or None to remove it. A new avatar removes every clip first; clips without an avatar
+        are a ``ProfileError``, with nothing changed."""
+        clips = clips or {}
         async with self._profile_lock:
+            if any(clips.values()) and avatar is None and (self._avatar is None or reset_avatar):
+                raise ProfileError("clips need an avatar: set one first or in the same call.")
             store = self.store
             changed: list[str] = []
             old_avatar_id = self._avatar.get("id") if self._avatar is not None else None
+            old_clips = dict(self._clips)
             if name is not None and name != self._profile_name:
                 await asyncio.to_thread(store.set_meta, "profile_name", name)
                 self._profile_name = name
                 changed.append("name")
             if avatar is not None and avatar.digest != self._avatar_digest:
-                file_id = f"f_{uuid.uuid4().hex}"
-                key, ciphertext = encrypt_file(avatar.jpeg)
-                dest = store.files_dir / f"{file_id}.bin"
-                await asyncio.to_thread(dest.write_bytes, ciphertext)
-                description = {"id": file_id, "name": "avatar.jpg", "mime": "image/jpeg", "kind": "image",
-                               "size": len(avatar.jpeg), "width": avatar.width, "height": avatar.height,
-                               "key": b64url(key)}
-                await asyncio.to_thread(store.add_file, description, str(dest), None)
+                description = await self._store_profile_file(avatar.jpeg, "avatar.jpg", "image/jpeg", "image",
+                                                             width=avatar.width, height=avatar.height)
+                await asyncio.to_thread(self._write_avatar_copy, avatar.jpeg)
                 updated_at = now_iso()
-                for key_name, value in (("profile_avatar", file_id), ("profile_avatar_digest", avatar.digest),
+                for key_name, value in (("profile_avatar", description["id"]), ("profile_avatar_digest", avatar.digest),
                                         ("profile_avatar_updated_at", updated_at)):
                     await asyncio.to_thread(store.set_meta, key_name, value)
                 self._avatar, self._avatar_digest, self._avatar_updated_at = description, avatar.digest, updated_at
@@ -861,15 +891,45 @@ class AlephAdapter(BasePlatformAdapter):
                 for key_name in ("profile_avatar", "profile_avatar_digest", "profile_avatar_updated_at"):
                     await asyncio.to_thread(store.set_meta, key_name, "")
                 self._avatar, self._avatar_digest, self._avatar_updated_at = None, "", ""
+                await asyncio.to_thread(self._avatar_copy.unlink, missing_ok=True)
                 changed.append("avatar")
+            if "avatar" in changed:
+                self._clips = {}
+            for clip_name, clip in clips.items():
+                if clip is None:
+                    self._clips.pop(clip_name, None)
+                elif self._clips.get(clip_name, {}).get("digest") != clip.digest:
+                    description = await self._store_profile_file(clip.mp4, f"{clip_name}.mp4", "video/mp4", "video",
+                                                                 width=AVATAR_SIDE, height=AVATAR_SIDE)
+                    self._clips[clip_name] = {"file": description, "digest": clip.digest}
+            if {n: c["digest"] for n, c in self._clips.items()} != {n: c["digest"] for n, c in old_clips.items()}:
+                await asyncio.to_thread(store.set_meta, "profile_clips", json.dumps(
+                    {n: {"id": c["file"]["id"], "digest": c["digest"]} for n, c in self._clips.items()}))
+                changed.append("avatar_clips")
             if "avatar" in changed and old_avatar_id:
                 await asyncio.to_thread(store.delete_file, old_avatar_id)
+            for clip_name, old in old_clips.items():
+                if self._clips.get(clip_name, {}).get("file") is not old["file"]:
+                    await asyncio.to_thread(store.delete_file, old["file"]["id"])
             if changed:
                 # Not a message: logged so every device catches up, never pushed.
                 await self._log("agent.profile", {"name": self._profile_name, "avatar": self._avatar_with_link(),
-                                                  "changed": changed, "at": now_iso()})
+                                                  "avatar_clips": self._clips_with_links(), "changed": changed,
+                                                  "at": now_iso()})
                 logger.info("Aleph: the agent changed its %s", " and ".join(changed))
             return {**self.profile_view(), "changed": changed}
+
+    async def _store_profile_file(self, data: bytes, name: str, mime: str, kind: str, *, width: int,
+                                  height: int) -> dict[str, Any]:
+        """Encrypt and keep one of the profile's files; its description, without a url."""
+        file_id = f"f_{uuid.uuid4().hex}"
+        key, ciphertext = encrypt_file(data)
+        dest = self.store.files_dir / f"{file_id}.bin"
+        await asyncio.to_thread(dest.write_bytes, ciphertext)
+        description = {"id": file_id, "name": name, "mime": mime, "kind": kind, "size": len(data), "width": width,
+                       "height": height, "key": b64url(key)}
+        await asyncio.to_thread(self.store.add_file, description, str(dest), None)
+        return description
 
     @staticmethod
     def _configured_model() -> str:

@@ -234,12 +234,14 @@ class AlephStore:
         ``reset: true``. Pairings, the server key and the agent's profile stay."""
         for table in _CONVERSATION_TABLES:
             self._db.execute(f"DROP TABLE IF EXISTS {table}")
-        avatar = self._meta_locked("profile_avatar") or ""
+        kept = [self._meta_locked("profile_avatar") or "",
+                *(clip["id"] for clip in json.loads(self._meta_locked("profile_clips") or "{}").values())]
         exists = self._db.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'files'").fetchone()
         if exists is not None:
-            for file_id, path in self._db.execute("SELECT id, path FROM files WHERE id != ?", (avatar,)).fetchall():
+            others = f"files WHERE id NOT IN ({', '.join('?' * len(kept))})"
+            for _, path in self._db.execute(f"SELECT id, path FROM {others}", kept).fetchall():
                 Path(path).unlink(missing_ok=True)
-            self._db.execute("DELETE FROM files WHERE id != ?", (avatar,))
+            self._db.execute(f"DELETE FROM {others}", kept)
         self._db.execute("DELETE FROM meta WHERE key NOT LIKE 'profile_%'")
 
     def close(self) -> None:
