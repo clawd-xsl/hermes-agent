@@ -25,8 +25,8 @@ from typing import TYPE_CHECKING, Any, Optional
 
 from plugins.platforms.aleph.projects.backend import (
     SECRET, Accepted, Ask, BackendSession, Delta, Event, Exit, Item, SessionSpec, Sink, TurnEnd)
-from plugins.platforms.aleph.projects import tag
-from plugins.platforms.aleph.projects.tag import reply_state
+from plugins.platforms.aleph.projects import coordination
+from plugins.platforms.aleph.projects.coordination import reply_state
 from plugins.platforms.aleph.projects.service import failed, now_iso, one_line, settle_item
 from plugins.platforms.aleph.projects.store import ThreadRow
 from plugins.platforms.aleph.server import INVALID_PARAMS, RpcError, event_frame
@@ -326,8 +326,8 @@ class Session:
         state = projects.state_dir / self.project
         self._token = projects.bus.issue(self.project, self.thread, self.top_level)
         instructions = await asyncio.to_thread(
-            tag.instructions, top_level=self.top_level, project=base.get("name") or "No Project", folder=folder,
-            memory=state / "memory", thread=own.get("name"))
+            coordination.instructions, top_level=self.top_level, project=base.get("name") or "No Project",
+            folder=folder, memory=state / "memory", thread=own.get("name"))
         spec = dataclasses.replace(spec, instructions=instructions, mcp=projects.bus.server(self._token),
                                    memory=str(state / "memory"), stop_report=str(state / f"{self.thread}.stop.json"))
         try:
@@ -477,12 +477,12 @@ class Session:
                 turn.quiet.discard(event.key)
             return
         call = event.call
-        if call is not None and call.server == tag.SERVER and event.key not in turn.items:
-            if call.tool in tag.QUIET:
+        if call is not None and call.server == coordination.SERVER and event.key not in turn.items:
+            if call.tool in coordination.QUIET:
                 if event.status == "in_progress":
                     turn.quiet.add(event.key)
                 return
-            if call.tool == tag.OPEN_THREAD and event.status == "in_progress":
+            if call.tool == coordination.OPEN_THREAD and event.status == "in_progress":
                 await self._park(turn, event.key, str(call.arguments.get("brief") or ""))
                 return
         fields = dict(event.fields)
