@@ -307,7 +307,7 @@ def test_one_shot_agent_uses_nonpersistent_native_history(monkeypatch):
     assert captured["closed"] is True
 
 
-def test_native_provider_timeout_reaches_child_and_expands_implicit_turn_cap(
+def test_native_provider_timeout_reaches_child_without_a_turn_cap(
     monkeypatch,
 ):
     monkeypatch.setattr(
@@ -321,7 +321,7 @@ def test_native_provider_timeout_reaches_child_and_expands_implicit_turn_cap(
     turn_timeout, request_timeout = _native_timeouts(agent, {})
 
     assert request_timeout == 900.0
-    assert turn_timeout == 905.0
+    assert turn_timeout is None
 
 
 def test_explicit_native_turn_cap_remains_independent_of_provider_timeout(

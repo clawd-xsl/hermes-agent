@@ -125,12 +125,14 @@ def test_child_env_maps_hermes_output_cap_and_total_attempts(tmp_path, monkeypat
     session.api_retry_count = 2
     monkeypatch.setenv("CLAUDE_CODE_MAX_OUTPUT_TOKENS", "99999")
     monkeypatch.setenv("CLAUDE_CODE_MAX_RETRIES", "99")
+    monkeypatch.delenv("HERMES_API_TIMEOUT", raising=False)
 
     env = session._build_env()
 
     assert env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] == "8192"
     assert env["CLAUDE_CODE_MAX_RETRIES"] == "2"
-    assert env["API_TIMEOUT_MS"] == "595000"
+    # No turn cap and no provider timeout: the HTTP runtimes' default request timeout.
+    assert env["API_TIMEOUT_MS"] == "1800000"
 
 
 def test_child_env_prefers_cross_transport_provider_timeout(tmp_path, monkeypatch):
@@ -178,7 +180,7 @@ def test_provider_timeout_change_invalidates_warm_child(tmp_path, monkeypatch):
 
     try:
         assert session.compatible(**compatible)
-        compatible["turn_timeout"] = session.turn_timeout + 60
+        compatible["turn_timeout"] = 660.0
         assert not session.compatible(**compatible)
         compatible["turn_timeout"] = session.turn_timeout
         compatible["provider_request_timeout"] = 91.0

@@ -241,25 +241,27 @@ def _native_api_retry_count(agent: Any) -> Optional[int]:
 def _native_timeouts(
     agent: Any,
     cfg: dict[str, Any],
-) -> tuple[float, Optional[float]]:
-    """Resolve the whole-turn and inner provider-request deadlines.
+) -> tuple[Optional[float], Optional[float]]:
+    """Resolve the optional whole-turn cap and the inner provider-request timeout.
 
-    ``model.claude_cli.turn_timeout_seconds`` bounds Claude Code's complete
-    private tool loop.  The provider timeout is the existing cross-transport
-    config contract and therefore has to reach Claude Code's ``API_TIMEOUT_MS``
-    as well.  When the Claude-specific whole-turn cap is left implicit, grow
-    it to leave the configured provider request enough room to finish; an
-    explicit whole-turn cap remains authoritative and may deliberately stop a
-    multi-step native turn sooner.
+    Like every other Hermes runtime, a Claude CLI turn has no wall-clock cap by
+    default: each provider request is bounded by its request timeout, each
+    Hermes tool by its own, and a turn that stops making progress by the turn
+    liveness watchdog (``agent.turn_liveness``). ``turn_timeout_seconds``
+    (floor 30 s) still opts into a hard cap on Claude Code's complete private
+    tool loop; 0, empty or unset means none. The provider timeout is the
+    cross-transport config contract and reaches Claude Code's ``API_TIMEOUT_MS``.
     """
     raw_turn_timeout = cfg.get("turn_timeout_seconds")
-    explicit_turn_timeout = raw_turn_timeout not in (None, "")
     try:
-        turn_timeout = float(raw_turn_timeout or 600)
+        turn_timeout: Optional[float] = float(raw_turn_timeout or 0)
     except (TypeError, ValueError):
-        turn_timeout = 600.0
-        explicit_turn_timeout = False
-    turn_timeout = max(30.0, min(turn_timeout, 3600.0))
+        logger.warning(
+            "model.claude_cli.turn_timeout_seconds=%r is not a number; using no turn cap",
+            raw_turn_timeout,
+        )
+        turn_timeout = 0.0
+    turn_timeout = max(30.0, turn_timeout) if turn_timeout and turn_timeout > 0 else None
 
     try:
         from hermes_cli.timeouts import get_provider_request_timeout
@@ -272,8 +274,6 @@ def _native_timeouts(
         provider_timeout = None
     if provider_timeout is not None:
         provider_timeout = float(provider_timeout)
-        if not explicit_turn_timeout:
-            turn_timeout = max(turn_timeout, provider_timeout + 5.0)
     return turn_timeout, provider_timeout
 
 

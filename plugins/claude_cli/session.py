@@ -14,6 +14,7 @@ import hashlib
 import importlib.util
 import json
 import logging
+import math
 import os
 import queue
 import shutil
@@ -28,6 +29,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from plugins.claude_cli import liveness
 from plugins.claude_cli.loopback import ClaudeToolLoopback
 
 logger = logging.getLogger(__name__)
@@ -580,7 +582,7 @@ class ClaudeCliSession:
         system_prompt: str,
         command: str = "claude",
         extra_args: Optional[list[str]] = None,
-        turn_timeout: float = 600.0,
+        turn_timeout: Optional[float] = None,
         reasoning_effort: Optional[str] = None,
         thinking_mode: Optional[str] = None,
         fast_mode: bool = False,
@@ -598,7 +600,7 @@ class ClaudeCliSession:
         self.system_prompt = system_prompt
         self.command = command
         self.extra_args = list(extra_args or [])
-        self.turn_timeout = turn_timeout
+        self.turn_timeout = liveness.turn_cap(turn_timeout)
         self.reasoning_effort = reasoning_effort
         self.thinking_mode = thinking_mode
         self.fast_mode = fast_mode
@@ -656,7 +658,9 @@ class ClaudeCliSession:
         self._stderr_lock = threading.Lock()
         self._turn_lock = threading.Lock()
         self._interrupt_requested = threading.Event()
+        self._interrupt_requested_at: Optional[float] = None
         self._interrupt_preserve_session = False
+        self._last_progress_at = time.monotonic()  # a Claude event or a loopback tool call
         self._runtime_dir: Optional[Path] = None
         self._closed = False
         self._created_at = time.monotonic()
@@ -730,7 +734,7 @@ class ClaudeCliSession:
             # wait deadline in place would leave a warm child enforcing the
             # old provider-request timeout, so a config change requires a
             # process restart just like max-output/retry changes do.
-            and float(turn_timeout) == float(self.turn_timeout)
+            and liveness.turn_cap(turn_timeout) == self.turn_timeout
             and provider_request_timeout == self.provider_request_timeout
             and persistent_binding is self.persistent_binding
             and auto_compaction_enabled is self.auto_compaction_enabled
@@ -785,17 +789,8 @@ class ClaudeCliSession:
             # first attempt.  The runtime performs that conversion before
             # constructing the session.
             env["CLAUDE_CODE_MAX_RETRIES"] = str(self.api_retry_count)
-        # A configured cross-transport provider timeout owns the individual
-        # Claude API request. Otherwise derive it from the Claude-specific host
-        # timeout, leaving five seconds for a structured terminal error before
-        # Hermes kills the complete private tool loop.
-        request_timeout = (
-            self.provider_request_timeout
-            if self.provider_request_timeout is not None
-            else max(1.0, self.turn_timeout - 5.0)
-        )
         env["API_TIMEOUT_MS"] = str(
-            max(1_000, int(request_timeout * 1_000))
+            max(1_000, int(self.request_timeout_seconds * 1_000))
         )
         if not self.auto_compaction_enabled:
             # ``compression.enabled: false`` disables automatic compression
@@ -816,11 +811,11 @@ class ClaudeCliSession:
         os.chmod(system_path, 0o600)
         proxy_path = Path(__file__).resolve().with_name("mcp_proxy.py")
         proxy_env = self.loopback.proxy_env()
-        # Keep the subprocess-side socket from imposing a hidden ten-minute
-        # ceiling on Hermes tools. The native host timeout is already the
-        # authoritative bound for the complete turn, including tool work.
+        # Keep the subprocess-side socket from imposing a hidden ceiling on
+        # Hermes tools: each tool has its own timeout, and an opted-in turn cap
+        # bounds the complete turn. "0" means no socket timeout.
         proxy_env["HERMES_CLAUDE_LOOPBACK_TIMEOUT_SECONDS"] = str(
-            max(1.0, float(self.turn_timeout))
+            float(self.turn_timeout) if self.turn_timeout is not None else 0.0
         )
         mcp_config = {
             "mcpServers": {
@@ -1673,6 +1668,7 @@ class ClaudeCliSession:
         # the child is launching: interrupt() sets the flag, then startup used
         # to erase it immediately before the request was written.
         self._interrupt_requested.clear()
+        self._interrupt_requested_at = None
         self._interrupt_preserve_session = False
         launch_started = time.monotonic()
         was_alive = self.is_alive
@@ -1822,20 +1818,15 @@ class ClaudeCliSession:
                 }
             )
             result.latency_ms["stdin_write"] = int((time.monotonic() - turn_started) * 1000)
-            deadline = time.monotonic() + self.turn_timeout
+            self._last_progress_at = time.monotonic()
+            deadline = self._last_progress_at + (self.turn_timeout or math.inf)
             while time.monotonic() < deadline:
                 try:
                     event = events.get(timeout=0.25)
                 except queue.Empty:
-                    heartbeat_now = time.monotonic()
-                    if heartbeat_now - last_activity_heartbeat >= 30.0:
-                        bound_agent = getattr(self.loopback, "_agent", None)
-                        touch_activity = getattr(
-                            bound_agent, "_touch_activity", None
-                        )
-                        if callable(touch_activity):
-                            touch_activity("waiting for Claude CLI response")
-                        last_activity_heartbeat = heartbeat_now
+                    quiet_now = time.monotonic()
+                    last_activity_heartbeat = liveness.report_alive(self, quiet_now, last_activity_heartbeat)
+                    liveness.stop_unanswered_interrupt(self, quiet_now)
                     if not self.is_alive:
                         if self._interrupt_requested.is_set():
                             # Budget exhaustion deliberately terminates the
@@ -1856,6 +1847,8 @@ class ClaudeCliSession:
                         break
                     continue
                 now = time.monotonic()
+                self._last_progress_at = now
+                last_activity_heartbeat = liveness.report_alive(self, now, last_activity_heartbeat)
                 if first_record_at is None:
                     first_record_at = now
                     result.latency_ms["first_record"] = int((now - turn_started) * 1000)
@@ -2343,7 +2336,13 @@ class ClaudeCliSession:
         finally:
             self.loopback.end_turn()
 
+    @property
+    def request_timeout_seconds(self) -> float:
+        return liveness.request_timeout(self)
+
     def interrupt(self, *, preserve_session: bool = True) -> None:
+        if not self._interrupt_requested.is_set():
+            self._interrupt_requested_at = time.monotonic()
         self._interrupt_requested.set()
         self._interrupt_preserve_session = bool(preserve_session)
         process = self._process

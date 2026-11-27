@@ -47,7 +47,9 @@ model:
   anthropic_runtime: "claude_cli"
   claude_cli:
     command: "claude"
-    turn_timeout_seconds: 600
+    # Optional: a hard cap on one turn's complete private tool loop. Unset
+    # (the default) means none, as with every other runtime.
+    # turn_timeout_seconds: 3600
     # Optional: may consume additional usage credits when available.
     fast_mode: false
 ```
@@ -218,12 +220,21 @@ bounded by TERM/KILL deadlines.
 Hermes maps `model.max_tokens` to Claude Code's native output cap, translates
 Hermes' total API-attempt ceiling to Claude's retry count, and applies
 `providers.anthropic.request_timeout_seconds` (or the model-specific
-`timeout_seconds`) to each child provider request. The separate
-`model.claude_cli.turn_timeout_seconds` bounds the complete private tool loop;
-when omitted, its default grows as needed to accommodate an explicitly longer
-provider request timeout. These startup-scoped values are part of the
-warm-child compatibility signature, so changing one retires the old process
-instead of silently leaving it on stale limits. Reasoning effort is mapped to
+`timeout_seconds`) to each child provider request; without one, a request
+gets the same `HERMES_API_TIMEOUT` default (1800 s) as the HTTP runtimes.
+
+A Claude CLI turn follows the other runtimes' timeout model: there is no
+wall-clock cap on the turn. Each provider request is bounded by its request
+timeout, each Hermes tool by its own, and a turn that stops moving by the turn
+liveness watchdog (`agent.turn_liveness.timeout_s`). While Claude Code is quiet,
+Hermes keeps the turn alive only for as long as a provider request could still
+be in flight; past that the watchdog sees the stall, and a child that does not
+answer the resulting interrupt within 30 seconds is stopped.
+`model.claude_cli.turn_timeout_seconds` (floor 30 s) opts into a hard cap on
+the complete private tool loop for deployments that want one. These
+startup-scoped values are part of the warm-child compatibility signature, so
+changing one retires the old process instead of silently leaving it on stale
+limits. Reasoning effort is mapped to
 Claude's native `--effort` and `--thinking` controls.
 
 Claude Code still does not expose arbitrary API-wire controls such as

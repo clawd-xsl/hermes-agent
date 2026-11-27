@@ -14,7 +14,7 @@ import os
 import socket
 import sys
 import uuid
-from typing import Any
+from typing import Any, Optional
 
 
 def _normalized_mcp_content(result: Any) -> list[dict[str, str]]:
@@ -109,18 +109,13 @@ class LoopbackClient:
         self._host = os.environ.get("HERMES_CLAUDE_LOOPBACK_HOST", "127.0.0.1")
         self._port = int(os.environ.get("HERMES_CLAUDE_LOOPBACK_PORT", "0"))
         self._token = os.environ.get("HERMES_CLAUDE_LOOPBACK_TOKEN", "")
+        # The host passes its opted-in turn cap, or 0 for none: then a tool call
+        # waits as long as the tool itself runs (each tool owns its timeout).
         try:
-            self._request_timeout = max(
-                1.0,
-                float(
-                    os.environ.get(
-                        "HERMES_CLAUDE_LOOPBACK_TIMEOUT_SECONDS",
-                        "600",
-                    )
-                ),
-            )
+            seconds = float(os.environ.get("HERMES_CLAUDE_LOOPBACK_TIMEOUT_SECONDS", "0"))
         except (TypeError, ValueError):
-            self._request_timeout = 600.0
+            seconds = 0.0
+        self._request_timeout: Optional[float] = max(1.0, seconds) if seconds > 0 else None
         if not self._port or not self._token:
             raise RuntimeError("Claude tool loopback configuration is missing")
 

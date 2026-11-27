@@ -24,6 +24,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import secrets
 import socketserver
 import threading
@@ -242,13 +243,30 @@ class ClaudeToolLoopback:
             self._agent = agent
 
     def _tool_batch_timeout(self) -> float:
-        """Use the owning native turn deadline for MCP batch coordination."""
+        """The owning native turn's opted-in cap for MCP batch coordination, else none
+        (inf): the batch leader's tools carry their own timeouts and interrupts."""
         session = getattr(self._agent, "_claude_cli_session", None)
         try:
-            timeout = float(getattr(session, "turn_timeout", 600.0))
+            timeout = float(getattr(session, "turn_timeout", None) or math.inf)
         except (TypeError, ValueError):
-            timeout = 600.0
+            timeout = math.inf
         return max(1.0, timeout)
+
+    def _mark_session_progress(self) -> None:
+        session = getattr(self._agent, "_claude_cli_session", None)
+        if session is not None:
+            from plugins.claude_cli.liveness import mark_progress
+
+            mark_progress(session)
+
+    def _call_tool_with_progress(self, params: dict[str, Any], *, execution_id: str = "") -> Any:
+        """A Hermes tool call is the turn moving while Claude Code waits on it quietly:
+        mark it at both ends so the session keeps vouching for the turn."""
+        self._mark_session_progress()
+        try:
+            return self._call_tool(params, execution_id=execution_id)
+        finally:
+            self._mark_session_progress()
 
     def begin_turn(
         self,
@@ -839,7 +857,7 @@ class ClaudeToolLoopback:
             if method == "call_tool":
                 return {
                     "id": request_id,
-                    "result": self._call_tool(
+                    "result": self._call_tool_with_progress(
                         params,
                         execution_id=str(request.get("execution_id") or ""),
                     ),
