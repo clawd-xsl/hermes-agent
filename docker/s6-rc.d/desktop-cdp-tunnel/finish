@@ -1,0 +1,10 @@
+#!/command/with-contenv sh
+# shellcheck shell=sh
+# No VM key mounted: report a permanent failure (125) so s6 does not respin.
+key="${DESKTOP_CDP_SSH_KEY:-/opt/desktop-vm/secrets/hermes-desktop-ed25519}"
+if [ ! -f "$key" ]; then
+    exit 125
+fi
+# A dropped tunnel: wait a moment before s6 restarts it.
+sleep 2
+exit 0

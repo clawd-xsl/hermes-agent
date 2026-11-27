@@ -1,0 +1,23 @@
+#!/command/with-contenv sh
+# shellcheck shell=sh
+# Forward the desktop VM's Chrome DevTools port into this container, so
+# browser_exec drives that real, headed Chrome (browser.cdp_url:
+# http://127.0.0.1:9222) instead of launching a headless Chromium here.
+# The local port matches the remote one because Chrome's /json/version names
+# its own port in webSocketDebuggerUrl. Runs as hermes, the key's owner.
+# Without the VM key mounted the slot exits cleanly and finish tells s6 not
+# to restart it.
+key="${DESKTOP_CDP_SSH_KEY:-/opt/desktop-vm/secrets/hermes-desktop-ed25519}"
+known_hosts="${DESKTOP_CDP_KNOWN_HOSTS:-/opt/desktop-vm/client/known_hosts}"
+if [ ! -f "$key" ] || [ ! -f "$known_hosts" ]; then
+    exit 0
+fi
+port="${DESKTOP_CDP_PORT:-9222}"
+exec /command/s6-setuidgid hermes ssh -N -T \
+    -i "$key" -p "${DESKTOP_CDP_SSH_PORT:-22050}" \
+    -o BatchMode=yes -o IdentitiesOnly=yes \
+    -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$known_hosts" \
+    -o HostKeyAlias=hermes-desktop -o LogLevel=ERROR \
+    -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
+    -L "127.0.0.1:$port:127.0.0.1:$port" \
+    "${DESKTOP_CDP_SSH_TARGET:-hermes@host.docker.internal}"
