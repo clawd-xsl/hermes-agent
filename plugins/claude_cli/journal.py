@@ -75,9 +75,22 @@ def _owner_digest(owner_key: str) -> str:
     return hashlib.sha256(owner_key.encode("utf-8")).hexdigest()
 
 
+def canonical_arguments(name: str, arguments: Any) -> Any:
+    """Tool arguments with string-typed values coerced to the tool's JSON Schema, for
+    comparing one call seen on two paths. The model's streamed input may say "485"
+    where Claude Code, coercing against the MCP schema, passes 485 to the tool and
+    records 485 in its transcript; the same call must not read as two intents. A
+    copy: the arguments a tool runs with are never changed here."""
+    if not isinstance(arguments, dict) or not arguments:
+        return arguments
+    from tools.arg_coercion import coerce_tool_args
+
+    return coerce_tool_args(name, copy.deepcopy(arguments))
+
+
 def _intent_signature(name: str, arguments: dict[str, Any]) -> str:
     payload = json.dumps(
-        arguments,
+        canonical_arguments(name, arguments),
         ensure_ascii=True,
         sort_keys=True,
         separators=(",", ":"),
@@ -280,9 +293,10 @@ class ClaudeCliToolJournal:
     @staticmethod
     def _assert_same_intent(record: dict[str, Any], intent: ToolIntent) -> None:
         expected = _intent_signature(intent.name, intent.arguments)
-        if (
-            str(record.get("name") or "") != intent.name
-            or str(record.get("signature") or "") != expected
+        if str(record.get("name") or "") != intent.name or (
+            str(record.get("signature") or "") != expected
+            # A record written before signatures were canonical: compare its arguments anew.
+            and _intent_signature(intent.name, record.get("arguments") or {}) != expected
         ):
             raise ClaudeCliToolJournalError(
                 "Claude CLI reused tool_use_id "

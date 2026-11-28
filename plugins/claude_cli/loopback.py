@@ -36,6 +36,7 @@ from typing import Any, Callable, Optional
 from plugins.claude_cli.journal import (
     ClaudeCliToolJournal,
     ToolIntent,
+    canonical_arguments,
 )
 
 logger = logging.getLogger(__name__)
@@ -102,7 +103,7 @@ def _tool_signature(name: str, arguments: Any) -> str:
             pass
     try:
         encoded = json.dumps(
-            arguments,
+            canonical_arguments(name, arguments),
             ensure_ascii=False,
             sort_keys=True,
             separators=(",", ":"),
