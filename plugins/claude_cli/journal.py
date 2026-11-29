@@ -355,6 +355,23 @@ class ClaudeCliToolJournal:
             if changed:
                 self._persist()
 
+    def native_arguments(self, native_tool_use_id: str) -> Optional[dict[str, Any]]:
+        """The recorded arguments of the intent this native tool_use_id names (as its
+        key or bound to an MCP-admitted intent), or None when no intent holds it."""
+        native_id = str(native_tool_use_id or "")
+        if not native_id:
+            return None
+        with (
+            self._lock,
+            _process_lock(self.lock_path),
+            _exclusive_file_lock(self.lock_path),
+        ):
+            self._load()
+            for key, record in self._records.items():
+                if key == native_id or record.get("native_tool_use_id") == native_id:
+                    return _safe_copy(record.get("arguments") or {})
+        return None
+
     def bind_native_id(self, tool_use_id: str, native_tool_use_id: str) -> None:
         """Attach Claude's delayed transcript id to an MCP-admitted intent."""
         local_id = str(tool_use_id or "")

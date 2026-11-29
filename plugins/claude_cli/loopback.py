@@ -126,6 +126,23 @@ def _normalized_arguments(arguments: Any) -> dict[str, Any]:
     return {}
 
 
+def _log_stream_divergence(name: str, claude_id: str, executed: dict[str, Any], streamed: dict[str, Any]) -> None:
+    """Name the keys (and value types, never values) where a streamed tool input differs
+    from the call Claude Code ran."""
+    if canonical_arguments(name, dict(executed)) == canonical_arguments(name, dict(streamed)):
+        return
+    differing = sorted(
+        f"{key}:{type(streamed.get(key)).__name__}->{type(executed.get(key)).__name__}"
+        for key in set(executed) | set(streamed)
+        if executed.get(key) != streamed.get(key)
+    )
+    logger.warning(
+        "Claude streamed %s input %s that differs from the call Claude Code ran (%s); "
+        "keeping the executed call",
+        name, claude_id, ", ".join(differing),
+    )
+
+
 def _strip_mcp_prefix(name: str) -> str:
     prefix = "mcp__hermes__"
     return name[len(prefix) :] if name.startswith(prefix) else name
@@ -428,27 +445,11 @@ class ClaudeToolLoopback:
                 name = str(block.get("name") or "")
                 arguments = _normalized_arguments(block.get("input") or {})
                 signature = _tool_signature(name, arguments)
-                match = next(
-                    (
-                        entry
-                        for entry in self._tool_projections
-                        if entry.claude_id == claude_id
-                        and entry.signature == signature
-                        and id(entry) not in matched_projection_ids
-                    ),
-                    None,
+                match, already_known = self._match_stream_block(
+                    claude_id, name, arguments, signature, matched_projection_ids
                 )
-                if match is None:
-                    match = next(
-                        (
-                            entry
-                            for entry in self._tool_projections
-                            if entry.claude_id is None
-                            and entry.signature == signature
-                            and id(entry) not in matched_projection_ids
-                        ),
-                        None,
-                    )
+                if already_known:
+                    continue
                 if match is None:
                     match = _ToolProjection(
                         signature=signature,
@@ -505,6 +506,40 @@ class ClaudeToolLoopback:
                     batch.sealed = True
                 self._prepare_batch_journal(batch)
             self._projection_condition.notify_all()
+
+    def _match_stream_block(
+        self,
+        claude_id: str,
+        name: str,
+        arguments: dict[str, Any],
+        signature: str,
+        matched: set[int],
+    ) -> tuple[Optional[_ToolProjection], bool]:
+        """The projection a streamed tool block belongs to, and whether the block is an
+        already-known call to skip.
+
+        The streamed input is the model's raw text, a provisional copy: Claude Code
+        validates and coerces it against the MCP schema before running the tool and
+        recording it, so it can differ from the call that actually ran (a number sent
+        as a string, a property the schema drops). A block whose native id this turn
+        already holds, or the effect journal already bound to an executed intent, is
+        that call; reading its stream copy as a new intent made the journal fail the
+        turn as a reused tool_use_id. Matching by exact signature comes first."""
+        for wanted_id in (claude_id, None):
+            for entry in self._tool_projections:
+                if entry.claude_id == wanted_id and entry.signature == signature and id(entry) not in matched:
+                    return entry, False
+        if not claude_id:
+            return None, False
+        for entry in self._tool_projections:
+            if entry.claude_id == claude_id and id(entry) not in matched:
+                _log_stream_divergence(name, claude_id, entry.arguments, arguments)
+                return entry, False
+        known = self._journal.native_arguments(claude_id) if self._journal is not None else None
+        if known is None:
+            return None, False
+        _log_stream_divergence(name, claude_id, known, arguments)
+        return None, True
 
     def reconcile_authoritative_projection(
         self, rows: list[dict[str, Any]]

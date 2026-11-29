@@ -61,11 +61,11 @@ def test_a_record_signed_before_canonical_signatures_still_matches(tmp_path, mon
     ClaudeCliToolJournal("owner", root=tmp_path).prepare_batch([_intent(path="/a", offset=485)])
 
 
-def _stream(loopback: ClaudeToolLoopback, *, claude_id: str, partial_json: str) -> None:
+def _stream(loopback: ClaudeToolLoopback, *, claude_id: str, partial_json: str, name: str = "read_file") -> None:
     for event in (
         {"type": "message_start", "message": {"id": "msg-1"}},
         {"type": "content_block_start", "index": 0,
-         "content_block": {"type": "tool_use", "id": claude_id, "name": "mcp__hermes__read_file", "input": {}}},
+         "content_block": {"type": "tool_use", "id": claude_id, "name": f"mcp__hermes__{name}", "input": {}}},
         {"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": partial_json}},
         {"type": "content_block_stop", "index": 0},
         {"type": "message_stop"},
@@ -88,6 +88,53 @@ def test_a_streamed_string_number_joins_the_coerced_mcp_call(tmp_path, read_file
 
         assert [entry.local_id for entry in loopback._tool_projections] == ["toolu_x"]
         assert "reused tool call id" not in caplog.text
+    finally:
+        loopback.end_turn()
+        loopback.close()
+
+
+def _loopback(tmp_path) -> ClaudeToolLoopback:
+    loopback = ClaudeToolLoopback(
+        _Agent(), serve=False, owner_key="identity",
+        journal=ClaudeCliToolJournal("identity", root=tmp_path),
+    )
+    loopback.begin_turn(task_id="t", user_task="steer", messages=[], projection_callback=lambda _rows: None)
+    return loopback
+
+
+def test_a_stream_copy_with_an_extra_property_joins_the_known_call(tmp_path, read_file_schema, caplog):
+    loopback = _loopback(tmp_path)
+    try:
+        loopback.register_tool_request(
+            name="delegate_task", arguments={"action": "steer", "message": "a — b"}, claude_id="toolu_y",
+        )
+        _stream(loopback, claude_id="toolu_y", name="delegate_task",
+                partial_json='{"action": "steer", "message": "a — b", "context": ""}')
+
+        assert [entry.local_id for entry in loopback._tool_projections] == ["toolu_y"]
+        assert loopback._tool_projections[0].arguments == {"action": "steer", "message": "a — b"}
+        assert "differs from the call Claude Code ran (context:str->NoneType)" in caplog.text
+    finally:
+        loopback.end_turn()
+        loopback.close()
+
+
+def test_a_late_stream_copy_of_an_executed_call_does_not_fail_the_turn(tmp_path, read_file_schema, caplog):
+    """The MCP call ran under its request id and the authoritative row bound the native
+    id in the journal; a stream copy arriving after that is the same call."""
+    loopback = _loopback(tmp_path)
+    journal = loopback._journal
+    journal.prepare_batch([ToolIntent(
+        tool_use_id="mcp_req", name="delegate_task",
+        arguments={"action": "steer", "message": "a — b"}, batch_id="mcp:req", ordinal=0,
+    )])
+    journal.bind_native_id("mcp_req", "toolu_z")
+    try:
+        _stream(loopback, claude_id="toolu_z", name="delegate_task",
+                partial_json='{"action": "steer", "message": "a — b", "context": ""}')
+
+        assert loopback._tool_projections == []
+        assert "keeping the executed call" in caplog.text
     finally:
         loopback.end_turn()
         loopback.close()
