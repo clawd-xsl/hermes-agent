@@ -1,13 +1,45 @@
 #!/bin/sh
 set -eu
 service=/run/service/finance-dashboard
+
+# The hermes user may command this service (supervise/control) and read its
+# status, but not subscribe to its events: 015-supervise-perms leaves the
+# service's event/ fifodir root-only, so `s6-svc -w…` fails with "unable to
+# subscribe to events ... Permission denied". Send the command, then poll
+# the status.
+await() {
+    # await <true|false> [old pid]: up to 15 s for the service to be down, or
+    # up as a process other than the old one.
+    want=$1 old=${2:-}
+    i=0
+    while [ "$i" -lt 150 ]; do
+        state=$(/command/s6-svstat -o up,pid "$service")
+        if [ "${state%% *}" = "$want" ] && { [ "$want" = false ] || [ "${state#* }" != "$old" ]; }; then
+            return 0
+        fi
+        sleep 0.1
+        i=$((i + 1))
+    done
+    echo "finance-dashboard: the service is not $([ "$want" = true ] && echo up || echo down) after 15 s" >&2
+    return 1
+}
+
 case "${1:-status}" in
     status) exec /command/s6-svstat "$service" ;;
-    start) exec /command/s6-svc -u -wu -T 15000 "$service" ;;
-    stop) exec /command/s6-svc -d -wD -T 15000 "$service" ;;
+    start)
+        /command/s6-svc -u "$service"
+        await true
+        ;;
+    stop)
+        /command/s6-svc -d "$service"
+        await false
+        ;;
     restart)
-        /command/s6-svc -d -wD -T 15000 "$service"
-        exec /command/s6-svc -u -wu -T 15000 "$service"
+        old=$(/command/s6-svstat -o pid "$service")
+        /command/s6-svc -d "$service"
+        await false
+        /command/s6-svc -u "$service"
+        await true "$old"
         ;;
     health) exec "${HERMES_HOME:-/opt/data}/venvs/plaid-finance/bin/python3" -c \
         'import urllib.request; r=urllib.request.urlopen("http://127.0.0.1:8766/healthz",timeout=10); print("HTTP",r.status)' ;;
