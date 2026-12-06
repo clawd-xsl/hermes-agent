@@ -403,3 +403,129 @@ async def test_small_text_files_are_inlined_and_the_gateway_says_so_truthfully(a
         assert "document: 'paper.pdf'" in prompt and "extract the document's text yourself" in prompt
     finally:
         await phone.close()
+
+
+# ── deleting ──────────────────────────────────────────────────────────────────────────────────
+
+
+async def _sent(phone, adapter, message_id, text, files, **extra):
+    attachments = [await phone.upload(adapter, data, name=name, mime="text/plain") for name, data in files]
+    answer = await phone.call("message.send", {"chat": "main", "id": message_id, "text": text,
+                                               "attachments": attachments, **extra})
+    assert "result" in answer, answer
+    return await _next(phone, "message.new")
+
+
+async def _next(phone, event_type):
+    """The next logged event of ``event_type`` (receipts and the like pass by)."""
+    while True:
+        params = (await phone.logged())["params"]
+        if params["type"] == event_type:
+            return params if event_type == "message.delete" else params["payload"]
+
+
+def _replay(adapter):
+    """The log a device catching up is sent (``hello`` with ``after`` before all of it)."""
+    return [{"type": event.type, "payload": event.payload} for event in adapter.store.events_after(0)]
+
+
+def _gone(adapter, file_id, agent_path):
+    return adapter.store.file(file_id) is None and not Path(agent_path).exists()
+
+
+@pytest.mark.asyncio
+async def test_a_deleted_message_leaves_every_device_and_takes_its_files(adapter):
+    phone = await _phone(adapter)
+    try:
+        await phone.hello()
+        sent = await _sent(phone, adapter, "m-1", "the plan", [("plan.txt", b"secret plan")])
+        file_id = sent["attachments"][0]["id"]
+        stored = adapter.store.file(file_id)
+        assert Path(stored.path).exists() and Path(stored.agent_path).exists()
+        await adapter.send("main", "Noted.")
+        await _next(phone, "message.new")
+        quoting = await _sent(phone, adapter, "m-2", "about this", [], reply_to="m-1")
+        assert quoting["reply_to"]["text"] == "the plan"
+
+        answer = await phone.call("message.delete", {"id": "m-1"})
+        event = await _next(phone, "message.delete")
+        assert event["payload"] == {"chat": "main", "id": "m-1"}
+        assert answer["result"] == {"seq": event["seq"]}
+        assert (await phone.call("message.delete", {"id": "m-1"}))["result"] == answer["result"]  # once
+        assert _gone(adapter, file_id, stored.agent_path) and not Path(stored.path).exists()
+        assert (await phone.call("file.ticket", {"id": file_id}))["error"]["code"] == -32602
+        # A resend of it does not bring it back.
+        again = await phone.call("message.send", {"chat": "main", "id": "m-1", "text": "the plan"})
+        assert again["result"] == answer["result"]
+
+        page = adapter.store.history("main", 10**6, 10)[0]
+        assert [m["id"] for m in page] == [page[0]["id"], "m-2"]  # the agent's reply and the quote
+        assert page[1]["reply_to"] == {"id": "m-1", "sender": "user", "text": "", "attachment": None,
+                                       "deleted": True}
+        # A device that catches up from the start never sees it, nor its text in a quote.
+        logged = _replay(adapter)
+        assert "the plan" not in str(logged) and file_id not in str(logged)
+        assert [e["payload"]["id"] for e in logged if e["type"] == "message.new"][-1] == "m-2"
+    finally:
+        await phone.close()
+
+
+@pytest.mark.asyncio
+async def test_deleting_an_attachment_keeps_the_rest_of_its_message(adapter):
+    phone = await _phone(adapter)
+    try:
+        await phone.hello()
+        sent = await _sent(phone, adapter, "m-1", "two files", [("a.txt", b"a"), ("b.txt", b"b")])
+        first, second = (item["id"] for item in sent["attachments"])
+        first_copy = adapter.store.file(first).agent_path
+        answer = await phone.call("message.delete", {"id": "m-1", "attachment": first})
+        event = await _next(phone, "message.delete")
+        assert event["payload"] == {"chat": "main", "id": "m-1", "attachment": first}
+        assert answer["result"] == {"seq": event["seq"]}
+        assert _gone(adapter, first, first_copy) and adapter.store.file(second) is not None
+        (message,) = adapter.store.history("main", 10**6, 10)[0]
+        assert message["text"] == "two files" and [a["id"] for a in message["attachments"]] == [second]
+        (logged,) = [e["payload"] for e in _replay(adapter) if e["type"] == "message.new"]
+        assert [a["id"] for a in logged["attachments"]] == [second]
+
+        # Its last content taken off, a message is gone whole.
+        only = await _sent(phone, adapter, "m-2", "", [("c.txt", b"c")])
+        await phone.call("message.delete", {"id": "m-2", "attachment": only["attachments"][0]["id"]})
+        assert (await _next(phone, "message.delete"))["payload"] == {"chat": "main", "id": "m-2"}
+        assert adapter.store.message("m-2") is None
+    finally:
+        await phone.close()
+
+
+@pytest.mark.asyncio
+async def test_what_cannot_be_deleted(adapter):
+    from tests.gateway.test_aleph import _approval_prompt
+    phone = await _phone(adapter)
+    try:
+        await phone.hello()
+        await _sent(phone, adapter, "m-1", "hi", [])
+        await adapter._send_exec_approval_prompt(_approval_prompt())
+        await adapter.send_draft("main", 1, "Writing")
+        for params in ({"id": "nope"}, {"id": "req-1"}, {"id": f"{adapter._draft_prefix}-1"},
+                       {"id": "m-1", "attachment": "f_" + "0" * 32}, {"id": 7}, {"id": "m-1", "attachment": ""}):
+            assert (await phone.call("message.delete", params))["error"]["code"] == -32602, params
+    finally:
+        await phone.close()
+
+
+@pytest.mark.asyncio
+async def test_the_agent_deletes_its_message_the_same_way(adapter, tmp_path):
+    path = tmp_path / "report.txt"
+    path.write_text("report")
+    phone = await _phone(adapter)
+    try:
+        await phone.hello()
+        sent = await adapter.send_document("main", str(path))
+        file_id = (await _next(phone, "message.new"))["attachments"][0]["id"]
+        assert await adapter.delete_message("main", sent.message_id)
+        assert (await _next(phone, "message.delete"))["payload"] == {"chat": "main", "id": sent.message_id}
+        assert adapter.store.file(file_id) is None
+        assert [e["type"] for e in _replay(adapter)] == ["message.delete"]
+        assert path.exists()  # the agent's own file is not the store's to remove
+    finally:
+        await phone.close()

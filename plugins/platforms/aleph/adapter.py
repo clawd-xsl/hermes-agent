@@ -11,6 +11,8 @@ Map onto the base adapter:
 - inbound ``message.send`` -> ``handle_message`` (idempotent by the phone's message id), echoed as
   ``message.new``;
 - ``send`` / ``edit_message`` / ``delete_message`` -> ``message.new`` / ``.edit`` / ``.delete``;
+- inbound ``message.delete`` -> the person deletes a message or one attachment of it, files and all
+  (``AlephStore.delete_message``, the path the agent's ``delete_message`` takes too);
 - ``send_draft`` -> live ``draft`` (whole text); the next text ``send`` carries its ``draft_id``;
 - ``send_typing`` / ``stop_typing`` / status text -> live ``typing``;
 - ``_send_exec_approval_prompt`` / ``send_clarify`` -> ``approval.request`` / ``clarify.request``;
@@ -966,6 +968,8 @@ class AlephAdapter(BasePlatformAdapter):
             if "thread" in params:
                 return {"seq": await self.projects.send(params)}
             return {"seq": await self._accept_user_message(params)}
+        if method == "message.delete":
+            return {"seq": await self._delete_call(params)}
         if method == "chat.stop":
             await self._stop(self._chat_param(params))
             return {}
@@ -1022,6 +1026,9 @@ class AlephAdapter(BasePlatformAdapter):
         location = clean_location(params.get("location"))
         async with self._intake_lock:
             existing = await asyncio.to_thread(self.store.message, message_id)
+            deleted = None if existing is not None else await asyncio.to_thread(self.store.deletion, message_id)
+            if deleted is not None:
+                return deleted  # a resend of a message the person has since deleted stays deleted
             if existing is not None:
                 if existing.sender != "user" or existing.chat != chat:
                     raise RpcError(INVALID_PARAMS, "id belongs to another message")
@@ -1376,10 +1383,11 @@ class AlephAdapter(BasePlatformAdapter):
         logged = run.parts if run is not None else []
         parts = [part for part in bubbles.cut(bubbles.split(text), run.cuts if run is not None else []) if part]
         for (message_id, was), now in zip(logged, parts):
-            if was != now:
+            # A part the person deleted meanwhile stays deleted.
+            if was != now and await asyncio.to_thread(self.store.message, message_id) is not None:
                 await self._log("message.edit", {"chat": chat, "id": message_id, "text": now})
         for message_id, _was in logged[len(parts):]:
-            await self._log("message.delete", {"chat": chat, "id": message_id})
+            await self._delete(message_id)
         fresh = parts[len(logged):] or ([""] if attachments else [])
         open_draft = self._open_draft.pop(chat, None)
         if open_draft is not None:
@@ -1442,8 +1450,38 @@ class AlephAdapter(BasePlatformAdapter):
         stored = await asyncio.to_thread(self.store.message, str(message_id))
         if stored is None or stored.sender != "agent":
             return False
-        await self._log("message.delete", {"chat": stored.chat, "id": stored.id})
-        return True
+        return await self._delete(stored.id) is not None
+
+    async def _delete_call(self, params: dict[str, Any]) -> int:
+        """``message.delete {id, attachment?}``: the person deletes a message of a chat, theirs or
+        the agent's, or one attachment of it."""
+        message_id, attachment = params.get("id"), params.get("attachment")
+        if not isinstance(message_id, str) or not message_id:
+            raise RpcError(INVALID_PARAMS, "id must be a message id")
+        if attachment is not None and (not isinstance(attachment, str) or not attachment):
+            raise RpcError(INVALID_PARAMS, "attachment must be a file id of that message")
+        stored = await asyncio.to_thread(self.store.message, message_id)
+        if stored is not None and stored.chat != CHAT_ID and stored.chat not in self._chats:
+            raise RpcError(INVALID_PARAMS, "no message of a chat with that id")  # a project's prompt
+        event = await self._delete(message_id, attachment)
+        if event is None:
+            raise RpcError(INVALID_PARAMS, "no message with that id" if attachment is None
+                           else "no such attachment on that message")
+        return event.seq
+
+    async def _delete(self, message_id: str, attachment: Optional[str] = None) -> Optional[LoggedEvent]:
+        """Delete a message or one attachment of it (``AlephStore.delete_message``), broadcast the
+        event the first time, and remove its files. None when there is no such message or attachment."""
+        async with self.append_lock:
+            done = await asyncio.to_thread(self.store.delete_message, message_id, attachment)
+            if done is None:
+                return None
+            event, paths, new = done
+            if new:
+                self._broadcast(event)
+        for path in paths:
+            await asyncio.to_thread(Path(path).unlink, missing_ok=True)
+        return event
 
     # ── drafts ─────────────────────────────────────────────────────────────────────────────────
 

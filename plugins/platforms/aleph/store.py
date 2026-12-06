@@ -4,7 +4,7 @@ server's static key.
 
 One SQLite file under ``$HERMES_HOME/aleph/``. The log is what a phone replays after ``hello``, one log
 for all chats and projects; ``seq`` is assigned here and increases by exactly one per logged event.
-Deleting a side chat or a project takes its events out of the log, so a replay may skip the seqs it had. Methods are synchronous and thread-safe (one connection behind a lock); the adapter
+Deleting a side chat, a project or a message takes its events out of the log, so a replay may skip the seqs it had. Methods are synchronous and thread-safe (one connection behind a lock); the adapter
 calls them through ``asyncio.to_thread`` under its own append lock, which also fixes the order in
 which events are broadcast.
 
@@ -30,6 +30,7 @@ from typing import Any, Optional
 from plugins.platforms.aleph.projects.store import SCHEMA as _PROJECT_SCHEMA
 from plugins.platforms.aleph.projects.store import TABLES as _PROJECT_TABLES
 from plugins.platforms.aleph.projects.store import ProjectTables
+from plugins.platforms.aleph.replies import snapshot
 
 # The conversation's layout. A store written under another one is not converted: its conversation
 # (events, messages, chats, steps and their files) is dropped, keeping pairings and the agent's profile.
@@ -336,8 +337,6 @@ class AlephStore:
                 self._db.execute("UPDATE messages SET text = ?, payload = ? WHERE id = ?",
                                  (current["text"], json.dumps(current, ensure_ascii=False, separators=(",", ":")),
                                   payload.get("id")))
-        elif event_type == "message.delete":
-            self._db.execute("DELETE FROM messages WHERE id = ?", (payload.get("id"),))
         elif event_type == "reaction":
             row = self._db.execute("SELECT reactions FROM messages WHERE id = ?",
                                    (payload.get("message_id"),)).fetchone()
@@ -381,6 +380,97 @@ class AlephStore:
         if row is None:
             return None
         return StoredMessage(row[0], int(row[1]), row[2], row[3], row[4], row[5], json.loads(row[6]), bool(row[7]))
+
+    def deletion(self, message_id: str) -> Optional[int]:
+        """The seq of the ``message.delete`` that deleted ``message_id`` whole, if one did."""
+        with self._lock:
+            row = self._db.execute(
+                "SELECT seq FROM events WHERE type = 'message.delete' AND json_extract(payload, '$.id') = ? "
+                "AND json_extract(payload, '$.attachment') IS NULL", (message_id,)).fetchone()
+        return int(row[0]) if row is not None else None
+
+    def delete_message(self, message_id: str, attachment: Optional[str] = None
+                       ) -> Optional[tuple[LoggedEvent, list[str], bool]]:
+        """Delete a message of a chat, or one ``attachment`` of it, and log ``message.delete``
+        atomically. A deleted message leaves the log: its ``message.new``, edits and reactions are
+        dropped, and a message quoting it keeps only who wrote it (``deleted``). An attachment taken
+        off leaves the message's logged ``message.new`` without it; taking off its last content
+        deletes the message. Returns the event, the paths of its files to remove (ciphertext and
+        the agent's copy) once committed, and whether the event is new: deleting again returns the
+        first event. None when ``message_id`` is no message, or ``attachment`` is not on it."""
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                done = self._delete_message_locked(message_id, attachment)
+                self._db.execute("COMMIT")
+            except BaseException:
+                self._db.execute("ROLLBACK")
+                raise
+        return done
+
+    def _delete_message_locked(self, message_id: str, attachment: Optional[str]
+                               ) -> Optional[tuple[LoggedEvent, list[str], bool]]:
+        for seq, body in self._db.execute(
+                "SELECT seq, payload FROM events WHERE type = 'message.delete' AND json_extract(payload, '$.id') = ?",
+                (message_id,)).fetchall():
+            logged = json.loads(body)
+            if logged.get("attachment") in (None, attachment):
+                return LoggedEvent(int(seq), "message.delete", logged), [], False
+        row = self._db.execute("SELECT chat, sender, text, attachments, payload FROM messages WHERE id = ?",
+                               (message_id,)).fetchone()
+        if row is None:
+            return None
+        chat, sender, text, attachments, body = row[0], row[1], row[2], json.loads(row[3]), json.loads(row[4])
+        if attachment is not None and attachment not in {item.get("id") for item in attachments}:
+            return None
+        kept = [item for item in attachments if attachment is not None and item.get("id") != attachment]
+        whole = attachment is None or not (kept or text.strip() or body.get("location"))
+        gone = [str(item.get("id")) for item in attachments if item not in kept]
+        paths = []
+        for file_id in gone:
+            stored = self._db.execute("SELECT path, agent_path FROM files WHERE id = ?", (file_id,)).fetchone()
+            if stored is not None:
+                paths += [path for path in stored if path]
+                self._db.execute("DELETE FROM files WHERE id = ?", (file_id,))
+        # A replay after this skips the dropped seqs; the next event must still follow the newest.
+        self._set_meta_locked("seq_floor", str(self._latest_locked()))
+        if whole:
+            self._db.execute(
+                "DELETE FROM events WHERE (type IN ('message.new', 'message.edit') AND json_extract(payload, '$.id') = ?) "
+                "OR (type = 'reaction' AND json_extract(payload, '$.message_id') = ?)", (message_id, message_id))
+            self._db.execute("DELETE FROM messages WHERE id = ?", (message_id,))
+            quote: dict[str, Any] = {"id": message_id, "sender": sender, "text": "", "attachment": None,
+                                     "deleted": True}
+            payload: dict[str, Any] = {"chat": chat, "id": message_id}
+        else:
+            keep = {item.get("id") for item in kept}
+            body["attachments"] = [item for item in body.get("attachments") or [] if item.get("id") in keep]
+            self._db.execute("UPDATE messages SET attachments = ?, payload = ? WHERE id = ?",
+                             (json.dumps(kept), json.dumps(body, ensure_ascii=False, separators=(",", ":")),
+                              message_id))
+            self._rewrite_locked("type = 'message.new' AND json_extract(payload, '$.id') = ?", message_id,
+                                 lambda logged: logged.update(attachments=[
+                                     item for item in logged.get("attachments") or [] if item.get("id") in keep]))
+            quote = snapshot(message_id, sender, text, kept, body.get("location"))
+            payload = {"chat": chat, "id": message_id, "attachment": attachment}
+        self._rewrite_locked("type = 'message.new' AND json_extract(payload, '$.reply_to.id') = ?", message_id,
+                             lambda logged: logged.update(reply_to=quote))
+        for quoting, quoted in self._db.execute(
+                "SELECT id, payload FROM messages WHERE json_extract(payload, '$.reply_to.id') = ?",
+                (message_id,)).fetchall():
+            current = json.loads(quoted)
+            current["reply_to"] = quote
+            self._db.execute("UPDATE messages SET payload = ? WHERE id = ?",
+                             (json.dumps(current, ensure_ascii=False, separators=(",", ":")), quoting))
+        return self._append_locked("message.delete", payload), paths, True
+
+    def _rewrite_locked(self, where: str, key: str, change) -> None:
+        """Change the logged payload of the events matching ``where`` (on ``key``) in place."""
+        for seq, body in self._db.execute(f"SELECT seq, payload FROM events WHERE {where}", (key,)).fetchall():
+            logged = json.loads(body)
+            change(logged)
+            self._db.execute("UPDATE events SET payload = ? WHERE seq = ?",
+                             (json.dumps(logged, ensure_ascii=False, separators=(",", ":")), seq))
 
     def mark_dispatched(self, message_id: str) -> None:
         with self._lock:
