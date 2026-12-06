@@ -11,6 +11,8 @@ Map onto the base adapter:
 - inbound ``message.send`` -> ``handle_message`` (idempotent by the phone's message id), echoed as
   ``message.new``;
 - ``send`` / ``edit_message`` / ``delete_message`` -> ``message.new`` / ``.edit`` / ``.delete``;
+- inbound ``message.delete`` -> the person deletes a message or one attachment of it, files and all
+  (``AlephStore.delete_message``, the path the agent's ``delete_message`` takes too);
 - ``send_draft`` -> live ``draft`` (whole text); the next text ``send`` carries its ``draft_id``;
 - ``send_typing`` / ``stop_typing`` / status text -> live ``typing``;
 - ``_send_exec_approval_prompt`` / ``send_clarify`` -> ``approval.request`` / ``clarify.request``;
@@ -55,7 +57,7 @@ from gateway.platforms.helpers import MessageDeduplicator
 
 from plugins.platforms.aleph import noise
 from plugins.platforms.aleph import activity, bubbles, reactions, replies
-from plugins.platforms.aleph.profile import DEFAULT_NAME, Avatar
+from plugins.platforms.aleph.profile import AVATAR_SIDE, DEFAULT_NAME, Avatar, Clip, ProfileError
 from plugins.platforms.aleph.files import TicketBook, decrypt_file, encrypt_file, file_url
 from plugins.platforms.aleph.noise import b64url, from_b64url
 from plugins.platforms.aleph.projects.backend import Backend
@@ -286,6 +288,8 @@ class _BubbleRun:
     or ``base.n``."""
     base: str
     parts: list[tuple[str, str]] = dataclasses.field(default_factory=list)  # (message id, text)
+    streamed: list[str] = dataclasses.field(default_factory=list)  # its parts as of the latest frame
+    cuts: list[tuple[int, str]] = dataclasses.field(default_factory=list)  # see ``bubbles.cut``
 
     @property
     def wire_id(self) -> str:
@@ -389,12 +393,18 @@ class AlephAdapter(BasePlatformAdapter):
         # What the handshakes may consult before anyone is authenticated: memory only.
         self._device_keys: dict[bytes, Device] = {}
         self._pending: Optional[tuple[bytes, float]] = None
+        # Counts in-process changes to the devices and the pairing, so a device check whose read
+        # started before one never puts back what it replaced.
+        self._local_changes = 0
         self._tickets: Optional[TicketBook] = None
-        # The agent's profile (name and avatar), loaded at connect; only the aleph tools change it.
+        # The agent's profile (name, avatar and its clips), loaded at connect; only the aleph tools
+        # change it.
         self._profile_name = AGENT_NAME
         self._avatar: Optional[dict[str, Any]] = None  # the avatar's file description, without a url
         self._avatar_digest = ""
         self._avatar_updated_at = ""
+        # Clip name -> {"file": its file description, without a url, "digest": the MP4's sha256}.
+        self._clips: dict[str, dict[str, Any]] = {}
         self._profile_lock = asyncio.Lock()
         # Activity (protocol "Activity"): the message each chat's turn answers, its open steps (in
         # start order), and the status line they give.
@@ -568,13 +578,20 @@ class AlephAdapter(BasePlatformAdapter):
         pending = self._pending
         return pending if pending is not None and pending[1] > time.time() else None
 
-    async def _reload_devices(self) -> None:
+    async def _reload_devices(self) -> bool:
+        """Read the devices and the pairing from the database; False when an in-process change
+        landed during the read, which then stands until the next check."""
         store = self._store
         if store is None:
-            return
+            return False
+        changes = self._local_changes
         devices = await asyncio.to_thread(store.devices)
+        pending = await asyncio.to_thread(store.pending_pairing)
+        if changes != self._local_changes:
+            return False
         self._device_keys = {device.public_key: device for device in devices}
-        self._pending = await asyncio.to_thread(store.pending_pairing)
+        self._pending = pending
+        return True
 
     async def complete_pairing(self, secret: bytes, public_key: bytes, *, name: str,
                                model: str) -> Optional[dict[str, Any]]:
@@ -587,6 +604,7 @@ class AlephAdapter(BasePlatformAdapter):
             return None
         self._pending = None
         self._device_keys[device.public_key] = device
+        self._local_changes += 1
         logger.info("Aleph: paired %s (%s, %s)", device.name, device.model or "unknown model", device.id)
         message_id = str(uuid.uuid4())
         text = f"New device paired: {device.name}"
@@ -606,8 +624,7 @@ class AlephAdapter(BasePlatformAdapter):
                 server = self._server
                 if server is None or self._store is None:
                     return
-                await self._reload_devices()
-                if server.connections:
+                if await self._reload_devices() and server.connections:
                     await server.close_devices({device.id for device in self._device_keys.values()})
             except asyncio.CancelledError:
                 raise
@@ -803,6 +820,7 @@ class AlephAdapter(BasePlatformAdapter):
         if model:
             info["model"] = model
         info["avatar"] = self._avatar_with_link()
+        info["avatar_clips"] = self._clips_with_links()
         return info
 
     # ── the agent's profile ────────────────────────────────────────────────────────────────────
@@ -813,46 +831,72 @@ class AlephAdapter(BasePlatformAdapter):
         avatar_id = await asyncio.to_thread(store.meta, "profile_avatar")
         stored = await asyncio.to_thread(store.file, avatar_id) if avatar_id else None
         if stored is not None and os.path.isfile(stored.path):
+            if not self._avatar_copy.is_file():
+                key = from_b64url(stored.description["key"])
+                jpeg = decrypt_file(key, await asyncio.to_thread(Path(stored.path).read_bytes))
+                await asyncio.to_thread(self._write_avatar_copy, jpeg)
             self._avatar = stored.description
             self._avatar_digest = await asyncio.to_thread(store.meta, "profile_avatar_digest") or ""
             self._avatar_updated_at = await asyncio.to_thread(store.meta, "profile_avatar_updated_at") or ""
         else:
             self._avatar, self._avatar_digest, self._avatar_updated_at = None, "", ""
+        self._clips = {}
+        for name, kept in json.loads(await asyncio.to_thread(store.meta, "profile_clips") or "{}").items():
+            stored = await asyncio.to_thread(store.file, kept["id"])
+            if self._avatar is not None and stored is not None and os.path.isfile(stored.path):
+                self._clips[name] = {"file": stored.description, "digest": kept["digest"]}
+
+    @property
+    def _avatar_copy(self) -> Path:
+        """The still in plain JPEG, for the agent to read or hand to its tools (the stored file is
+        encrypted)."""
+        return self.state_dir / "avatar.jpg"
+
+    def _write_avatar_copy(self, jpeg: bytes) -> None:
+        partial = self._avatar_copy.with_suffix(".partial")
+        partial.write_bytes(jpeg)
+        os.replace(partial, self._avatar_copy)  # a reader never sees half a picture
 
     def _avatar_with_link(self) -> Optional[dict[str, Any]]:
         return self._with_links([self._avatar])[0] if self._avatar is not None else None
+
+    def _clips_with_links(self) -> dict[str, dict[str, Any]]:
+        names = sorted(self._clips)
+        return dict(zip(names, self._with_links([self._clips[name]["file"] for name in names])))
 
     def profile_view(self) -> dict[str, Any]:
         """What the agent sees of its profile (``aleph_get_profile``)."""
         avatar = None
         if self._avatar is not None:
             avatar = {"width": self._avatar.get("width"), "height": self._avatar.get("height"),
-                      "updated_at": self._avatar_updated_at}
-        return {"name": self._profile_name, "avatar": avatar}
+                      "updated_at": self._avatar_updated_at, "path": str(self._avatar_copy)}
+        return {"name": self._profile_name, "avatar": avatar, "avatar_clips": sorted(self._clips)}
 
     async def update_profile(self, *, name: Optional[str] = None, avatar: Optional[Avatar] = None,
-                             reset_avatar: bool = False) -> dict[str, Any]:
+                             reset_avatar: bool = False,
+                             clips: Optional[dict[str, Optional[Clip]]] = None) -> dict[str, Any]:
         """Apply a validated change (on the gateway's loop) and log ``agent.profile`` if anything
-        changed. Returns the profile view plus ``changed``."""
+        changed. Returns the profile view plus ``changed``. ``clips`` maps a clip's name to its new
+        form, or None to remove it. A new avatar removes every clip first; clips without an avatar
+        are a ``ProfileError``, with nothing changed."""
+        clips = clips or {}
         async with self._profile_lock:
+            if any(clips.values()) and avatar is None and (self._avatar is None or reset_avatar):
+                raise ProfileError("clips need an avatar: set one first or in the same call.")
             store = self.store
             changed: list[str] = []
             old_avatar_id = self._avatar.get("id") if self._avatar is not None else None
+            old_clips = dict(self._clips)
             if name is not None and name != self._profile_name:
                 await asyncio.to_thread(store.set_meta, "profile_name", name)
                 self._profile_name = name
                 changed.append("name")
             if avatar is not None and avatar.digest != self._avatar_digest:
-                file_id = f"f_{uuid.uuid4().hex}"
-                key, ciphertext = encrypt_file(avatar.jpeg)
-                dest = store.files_dir / f"{file_id}.bin"
-                await asyncio.to_thread(dest.write_bytes, ciphertext)
-                description = {"id": file_id, "name": "avatar.jpg", "mime": "image/jpeg", "kind": "image",
-                               "size": len(avatar.jpeg), "width": avatar.width, "height": avatar.height,
-                               "key": b64url(key)}
-                await asyncio.to_thread(store.add_file, description, str(dest), None)
+                description = await self._store_profile_file(avatar.jpeg, "avatar.jpg", "image/jpeg", "image",
+                                                             width=avatar.width, height=avatar.height)
+                await asyncio.to_thread(self._write_avatar_copy, avatar.jpeg)
                 updated_at = now_iso()
-                for key_name, value in (("profile_avatar", file_id), ("profile_avatar_digest", avatar.digest),
+                for key_name, value in (("profile_avatar", description["id"]), ("profile_avatar_digest", avatar.digest),
                                         ("profile_avatar_updated_at", updated_at)):
                     await asyncio.to_thread(store.set_meta, key_name, value)
                 self._avatar, self._avatar_digest, self._avatar_updated_at = description, avatar.digest, updated_at
@@ -861,15 +905,45 @@ class AlephAdapter(BasePlatformAdapter):
                 for key_name in ("profile_avatar", "profile_avatar_digest", "profile_avatar_updated_at"):
                     await asyncio.to_thread(store.set_meta, key_name, "")
                 self._avatar, self._avatar_digest, self._avatar_updated_at = None, "", ""
+                await asyncio.to_thread(self._avatar_copy.unlink, missing_ok=True)
                 changed.append("avatar")
+            if "avatar" in changed:
+                self._clips = {}
+            for clip_name, clip in clips.items():
+                if clip is None:
+                    self._clips.pop(clip_name, None)
+                elif self._clips.get(clip_name, {}).get("digest") != clip.digest:
+                    description = await self._store_profile_file(clip.mp4, f"{clip_name}.mp4", "video/mp4", "video",
+                                                                 width=AVATAR_SIDE, height=AVATAR_SIDE)
+                    self._clips[clip_name] = {"file": description, "digest": clip.digest}
+            if {n: c["digest"] for n, c in self._clips.items()} != {n: c["digest"] for n, c in old_clips.items()}:
+                await asyncio.to_thread(store.set_meta, "profile_clips", json.dumps(
+                    {n: {"id": c["file"]["id"], "digest": c["digest"]} for n, c in self._clips.items()}))
+                changed.append("avatar_clips")
             if "avatar" in changed and old_avatar_id:
                 await asyncio.to_thread(store.delete_file, old_avatar_id)
+            for clip_name, old in old_clips.items():
+                if self._clips.get(clip_name, {}).get("file") is not old["file"]:
+                    await asyncio.to_thread(store.delete_file, old["file"]["id"])
             if changed:
                 # Not a message: logged so every device catches up, never pushed.
                 await self._log("agent.profile", {"name": self._profile_name, "avatar": self._avatar_with_link(),
-                                                  "changed": changed, "at": now_iso()})
+                                                  "avatar_clips": self._clips_with_links(), "changed": changed,
+                                                  "at": now_iso()})
                 logger.info("Aleph: the agent changed its %s", " and ".join(changed))
             return {**self.profile_view(), "changed": changed}
+
+    async def _store_profile_file(self, data: bytes, name: str, mime: str, kind: str, *, width: int,
+                                  height: int) -> dict[str, Any]:
+        """Encrypt and keep one of the profile's files; its description, without a url."""
+        file_id = f"f_{uuid.uuid4().hex}"
+        key, ciphertext = encrypt_file(data)
+        dest = self.store.files_dir / f"{file_id}.bin"
+        await asyncio.to_thread(dest.write_bytes, ciphertext)
+        description = {"id": file_id, "name": name, "mime": mime, "kind": kind, "size": len(data), "width": width,
+                       "height": height, "key": b64url(key)}
+        await asyncio.to_thread(self.store.add_file, description, str(dest), None)
+        return description
 
     @staticmethod
     def _configured_model() -> str:
@@ -894,6 +968,8 @@ class AlephAdapter(BasePlatformAdapter):
             if "thread" in params:
                 return {"seq": await self.projects.send(params)}
             return {"seq": await self._accept_user_message(params)}
+        if method == "message.delete":
+            return {"seq": await self._delete_call(params)}
         if method == "chat.stop":
             await self._stop(self._chat_param(params))
             return {}
@@ -950,6 +1026,9 @@ class AlephAdapter(BasePlatformAdapter):
         location = clean_location(params.get("location"))
         async with self._intake_lock:
             existing = await asyncio.to_thread(self.store.message, message_id)
+            deleted = None if existing is not None else await asyncio.to_thread(self.store.deletion, message_id)
+            if deleted is not None:
+                return deleted  # a resend of a message the person has since deleted stays deleted
             if existing is not None:
                 if existing.sender != "user" or existing.chat != chat:
                     raise RpcError(INVALID_PARAMS, "id belongs to another message")
@@ -972,6 +1051,7 @@ class AlephAdapter(BasePlatformAdapter):
             if quoted is not None:
                 payload["reply_to"] = quoted
             payload["created_at"] = now_iso()
+            await self._cut_reply(chat)
             event = await self._log("message.new", payload, message={
                 "id": message_id, "sender": "user", "kind": "text", "text": text, "attachments": attachments})
             await self._dispatch_user_message(chat, message_id, text, attachments, reply_to, location)
@@ -1301,12 +1381,13 @@ class AlephAdapter(BasePlatformAdapter):
         ack, "stopped") comes marked interim, as kind "system", and leaves the draft alone."""
         run = self._bubbles.pop(chat, None)
         logged = run.parts if run is not None else []
-        parts = bubbles.split(text)
+        parts = [part for part in bubbles.cut(bubbles.split(text), run.cuts if run is not None else []) if part]
         for (message_id, was), now in zip(logged, parts):
-            if was != now:
+            # A part the person deleted meanwhile stays deleted.
+            if was != now and await asyncio.to_thread(self.store.message, message_id) is not None:
                 await self._log("message.edit", {"chat": chat, "id": message_id, "text": now})
         for message_id, _was in logged[len(parts):]:
-            await self._log("message.delete", {"chat": chat, "id": message_id})
+            await self._delete(message_id)
         fresh = parts[len(logged):] or ([""] if attachments else [])
         open_draft = self._open_draft.pop(chat, None)
         if open_draft is not None:
@@ -1336,8 +1417,9 @@ class AlephAdapter(BasePlatformAdapter):
         return last_id
 
     async def _log_agent_message(self, chat: str, text: str, attachments: list[dict[str, Any]], *,
-                                 kind: str = "text", extra: Optional[dict[str, Any]] = None) -> str:
-        message_id = str(uuid.uuid4())
+                                 kind: str = "text", extra: Optional[dict[str, Any]] = None,
+                                 message_id: Optional[str] = None) -> str:
+        message_id = message_id or str(uuid.uuid4())
         payload: dict[str, Any] = {"chat": chat, "id": message_id, "sender": "agent", "text": text,
                                    "attachments": self._with_links(attachments), "created_at": now_iso()}
         if kind != "text":
@@ -1368,8 +1450,38 @@ class AlephAdapter(BasePlatformAdapter):
         stored = await asyncio.to_thread(self.store.message, str(message_id))
         if stored is None or stored.sender != "agent":
             return False
-        await self._log("message.delete", {"chat": stored.chat, "id": stored.id})
-        return True
+        return await self._delete(stored.id) is not None
+
+    async def _delete_call(self, params: dict[str, Any]) -> int:
+        """``message.delete {id, attachment?}``: the person deletes a message of a chat, theirs or
+        the agent's, or one attachment of it."""
+        message_id, attachment = params.get("id"), params.get("attachment")
+        if not isinstance(message_id, str) or not message_id:
+            raise RpcError(INVALID_PARAMS, "id must be a message id")
+        if attachment is not None and (not isinstance(attachment, str) or not attachment):
+            raise RpcError(INVALID_PARAMS, "attachment must be a file id of that message")
+        stored = await asyncio.to_thread(self.store.message, message_id)
+        if stored is not None and stored.chat != CHAT_ID and stored.chat not in self._chats:
+            raise RpcError(INVALID_PARAMS, "no message of a chat with that id")  # a project's prompt
+        event = await self._delete(message_id, attachment)
+        if event is None:
+            raise RpcError(INVALID_PARAMS, "no message with that id" if attachment is None
+                           else "no such attachment on that message")
+        return event.seq
+
+    async def _delete(self, message_id: str, attachment: Optional[str] = None) -> Optional[LoggedEvent]:
+        """Delete a message or one attachment of it (``AlephStore.delete_message``), broadcast the
+        event the first time, and remove its files. None when there is no such message or attachment."""
+        async with self.append_lock:
+            done = await asyncio.to_thread(self.store.delete_message, message_id, attachment)
+            if done is None:
+                return None
+            event, paths, new = done
+            if new:
+                self._broadcast(event)
+        for path in paths:
+            await asyncio.to_thread(Path(path).unlink, missing_ok=True)
+        return event
 
     # ── drafts ─────────────────────────────────────────────────────────────────────────────────
 
@@ -1399,27 +1511,45 @@ class AlephAdapter(BasePlatformAdapter):
             run = self._bubbles[chat] = _BubbleRun(base)
         # A segment after a tool call opens with blank lines the final message does not have.
         closed, writing = bubbles.split_streaming(content or "")
+        run.streamed = [*closed, writing] if writing else closed
+        pieces = bubbles.cut(run.streamed, run.cuts)
+        done, tip = (pieces[:-1], pieces[-1]) if writing else (pieces, "")
         try:
-            for part in closed[len(run.parts):]:
-                wire_id = run.wire_id
-                open_draft = self._open_draft.get(chat)
-                extra = {"draft_id": wire_id} if open_draft is not None and open_draft[0] == wire_id else {}
-                if extra:
-                    self._open_draft.pop(chat)
-                    self._end_draft(wire_id)
-                run.parts.append((await self._log_agent_message(chat, part, [], extra=extra), part))
+            await self._log_parts(chat, run, done)
         except Exception as exc:
             logger.error("Aleph: logging a reply's part failed: %s", exc)
             return SendResult(success=False, error=str(exc))
-        if not writing:
+        if not tip:
             return SendResult(success=True)
         wire_id = run.wire_id
         previous = self._open_draft.get(chat)
         if previous is not None and previous[0] != wire_id:
             self._live("draft.clear", {"chat": chat, "draft_id": previous[0]})
-        self._open_draft[chat] = (wire_id, writing)
-        self._live("draft", {"chat": chat, "draft_id": wire_id, "text": writing})
+        self._open_draft[chat] = (wire_id, tip)
+        self._live("draft", {"chat": chat, "draft_id": wire_id, "text": tip})
         return SendResult(success=True)
+
+    async def _log_parts(self, chat: str, run: _BubbleRun, done: list[str]) -> None:
+        """Log the reply's finished parts not logged yet, the first completing the open draft. Each
+        is counted as logged before its event is written, so a frame meanwhile never logs it twice."""
+        for part in [part for part in done if part][len(run.parts):]:
+            wire_id, message_id = run.wire_id, str(uuid.uuid4())
+            open_draft = self._open_draft.get(chat)
+            extra = {"draft_id": wire_id} if open_draft is not None and open_draft[0] == wire_id else {}
+            if extra:
+                self._open_draft.pop(chat)
+                self._end_draft(wire_id)
+            run.parts.append((message_id, part))
+            await self._log_agent_message(chat, part, [], extra=extra, message_id=message_id)
+
+    async def _cut_reply(self, chat: str) -> None:
+        """The person wrote while a reply streamed: what they saw of it becomes its message now, logged
+        before theirs so it stays above it, and the reply goes on in a draft under their message."""
+        run = self._bubbles.get(chat)
+        if run is None or not run.streamed or chat not in self._open_draft:
+            return
+        run.cuts.append((len(run.streamed) - 1, run.streamed[-1]))
+        await self._log_parts(chat, run, bubbles.cut(run.streamed, run.cuts)[:-1])
 
     async def abandon_open_draft(self, chat_id: str, content: str,
                                  metadata: Optional[dict[str, Any]] = None) -> SendResult:

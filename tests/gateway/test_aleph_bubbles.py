@@ -11,7 +11,7 @@ import pytest_asyncio
 
 from gateway.config import PlatformConfig
 from plugins.platforms.aleph import tools as aleph_tools
-from plugins.platforms.aleph.bubbles import split, split_streaming
+from plugins.platforms.aleph.bubbles import cut, split, split_streaming
 from tests.gateway.aleph_phone import connect, pair_device
 
 BREAK = "<message_break/>"
@@ -44,6 +44,14 @@ def test_the_marker_breaks_text_but_not_code():
     assert split_streaming(f"Hi.{BREAK}How are<message_br") == (["Hi."], "How are")
     assert split_streaming("```\n<message_br") == ([], "```")
 
+    # Where the person wrote while it streamed, what was shown is its own message; a code block
+    # cut there closes, and the rest reopens it.
+    assert cut(["Print at GHC, double-sided."], [(0, "Print at GHC")]) == ["Print at GHC", ", double-sided."]
+    assert cut(["Done.", "Run:\n```sh\nlpr a.pdf\nlpq"], [(1, "Run:\n```sh\nlpr a.pdf")]) == [
+        "Done.", "Run:\n```sh\nlpr a.pdf\n```", "```sh\nlpq"]
+    assert cut(["Shown"], [(0, "Shown")]) == ["Shown", ""]  # nothing written since
+    # A run that started its answer over (a redirect): what was shown stands, the new answer follows.
+    assert cut(["Fresh answer."], [(0, "Old start")]) == ["Old start", "Fresh answer."]
 
 async def _messages(phone, count):
     frames = []
@@ -137,5 +145,29 @@ async def test_options_ride_on_the_last_part_of_the_turns_next_reply(adapter):
             assert result["isError"] is True and "Nothing was attached" in result["content"][0]["text"], bad
         await adapter.send("main", "No options.")
         assert "options" not in (await _messages(phone, 1))[0][1] and adapter.store.latest() == latest + 1
+    finally:
+        await phone.close()
+
+
+@pytest.mark.asyncio
+async def test_a_message_sent_while_a_reply_streams_stands_under_what_was_shown(adapter):
+    phone = await connect(adapter, adapter.keys)
+    try:
+        await phone.hello()
+        await adapter.send_draft("main", 4, "Uploaded. It prints")
+        (_, draft), = await _messages(phone, 1)
+        await phone.call("message.send", {"chat": "main", "id": "U2", "text": "double-sided!"})
+        (_, shown), (_, theirs) = await _messages(phone, 2)
+        assert shown["text"] == "Uploaded. It prints" and shown["draft_id"] == draft["draft_id"]
+        assert theirs["id"] == "U2"
+        # The reply goes on in a draft of its own under their message, then ends there.
+        await adapter.send_draft("main", 4, "Uploaded. It prints double-sided by default.")
+        (_, rest), = await _messages(phone, 1)
+        assert rest["text"] == "double-sided by default." and rest["draft_id"] != draft["draft_id"]
+        await adapter.send("main", "Uploaded. It prints double-sided by default.", reply_to="U1")
+        (_, last), = await _messages(phone, 1)
+        assert last["draft_id"] == rest["draft_id"] and "reply_to" not in last
+        texts = [m["text"] for m in adapter.store.history("main", 10**6, 10)[0]]
+        assert texts == ["Uploaded. It prints", "double-sided!", "double-sided by default."]
     finally:
         await phone.close()

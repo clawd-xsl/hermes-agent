@@ -408,12 +408,14 @@ async def test_pushes_group_by_chat(adapter):
     await adapter.handle_call("chat.create", {"id": SIDE})
     await adapter.send(SIDE, "side reply")
     await adapter.send("main", "main reply")
-    for _ in range(50):
-        if len(adapter._push.sent) == 2:
-            break
+    deadline = time.monotonic() + 5
+    while len(adapter._push.sent) < 2:
+        assert time.monotonic() < deadline, "timed out"
         await asyncio.sleep(0.01)
+    # Each push goes out on its own task, so they may leave in either order.
     payloads = [payload for _token, _env, payload in adapter._push.sent]
-    assert [(p["aps"]["thread-id"], p["aleph"]["chat"]) for p in payloads] == [(SIDE, SIDE), ("main", "main")]
+    assert sorted((p["aps"]["thread-id"], p["aleph"]["chat"]) for p in payloads) == sorted(
+        [(SIDE, SIDE), ("main", "main")])
 
 
 # ── the store's layout ────────────────────────────────────────────────────────────────────────

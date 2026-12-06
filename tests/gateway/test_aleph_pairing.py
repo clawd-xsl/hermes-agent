@@ -133,6 +133,36 @@ async def test_pairing_exists_only_while_one_is_pending_and_works_through_the_tu
 
 
 @pytest.mark.asyncio
+async def test_a_device_check_that_read_before_a_pairing_does_not_undo_it(adapter, monkeypatch):
+    """The gateway's device check reads the database off the loop; a device that pairs while one
+    is reading stays known, so its connection is not taken for a revoked device's."""
+    import threading
+    from plugins.platforms.aleph.store import AlephStore
+    secret, keys = start_pairing(adapter), noise.KeyPair.generate()
+    reading, release, devices = threading.Event(), threading.Event(), AlephStore.devices
+
+    def held(store):
+        found = devices(store)
+        reading.set()
+        release.wait(5)
+        return found
+    monkeypatch.setattr(AlephStore, "devices", held)
+    assert await asyncio.to_thread(reading.wait, 5)  # the check has read: no device yet
+    monkeypatch.setattr(AlephStore, "devices", devices)
+    async with aiohttp.ClientSession() as session:
+        _, code = await run_pairing(session, adapter, secret, keys, {"name": "New"})
+    assert code is None
+    phone = await _phone(adapter, keys)
+    try:
+        release.set()
+        await asyncio.sleep(0.2)  # the held check lands
+        answer = await asyncio.wait_for(phone.call("file.ticket", {"id": "f_none"}), 5)
+        assert answer["error"]["code"] == -32602  # answered: the connection is still open
+    finally:
+        await phone.close()
+
+
+@pytest.mark.asyncio
 async def test_a_pairing_started_by_the_cli_becomes_reachable(adapter):
     """`hermes aleph pair` runs in another process: the gateway picks its pairing up from the
     database on its poll, and keeps it in memory for the unauthenticated endpoint."""

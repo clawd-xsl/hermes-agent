@@ -5,24 +5,39 @@ inline code span the marker is text."""
 from __future__ import annotations
 
 import re
+from typing import Optional
 
 MARKER = "<message_break/>"
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+
+
+Fence = tuple[str, str]  # an open fenced code block: its marker run and its opening line
+
+
+def _after(fence: Optional[Fence], line: str) -> Optional[Fence]:
+    """The fenced code block open after ``line``, given the one open before it."""
+    opened = _FENCE.match(line)
+    if fence is None:
+        return (opened.group(1), line.strip()) if opened else None
+    closes = opened is not None and opened.group(1)[0] == fence[0][0] and len(opened.group(1)) >= len(fence[0]) \
+        and not line[opened.end():].strip()
+    return None if closes else fence
+
+
+def _open_fence(text: str) -> Optional[Fence]:
+    fence = None
+    for line in text.split("\n"):
+        fence = _after(fence, line)
+    return fence
 
 
 def _marker_offsets(text: str) -> list[int]:
     """Where the markers that break the text start: not inside a fence or a code span."""
     offsets, fence, start = [], None, 0
     for line in text.split("\n"):
-        opened = _FENCE.match(line)
-        if fence is not None:
-            if opened and opened.group(1)[0] == fence[0] and len(opened.group(1)) >= len(fence) \
-                    and not line[opened.end():].strip():
-                fence = None
-        elif opened:
-            fence = opened.group(1)
-        else:
+        if fence is None and not _FENCE.match(line):
             offsets += [start + i for i in _line_markers(line)]
+        fence = _after(fence, line)
         start += len(line) + 1
     return offsets
 
@@ -75,3 +90,32 @@ def split_streaming(text: str) -> tuple[list[str], str]:
             tail = tail[:-cut]
             break
     return [part for part in map(_trim, closed) if part], _trim(tail)
+
+
+def cut(parts: list[str], cuts: list[tuple[int, str]]) -> list[str]:
+    """``parts`` cut where the person wrote while the reply streamed: each ``(part, shown)`` is a part
+    whose text so far, ``shown``, became a message of its own, above theirs. A cut inside a code
+    block closes the block there and the rest reopens it. A part that no longer starts with what was
+    shown (its run started its answer over) keeps that message as it was, and goes on whole after it.
+    The last piece of a part is empty when nothing was written after its cut."""
+    pieces = []
+    for index, part in enumerate(parts):
+        start, reopen = 0, ""
+        for shown in [shown for at, shown in cuts if at == index]:
+            source = part if part.startswith(shown) else shown
+            pieces.append(_piece(source, start, len(shown), reopen, cut=True))
+            fence = _open_fence(shown)
+            start, reopen = (len(shown) if source is part else 0), fence[1] if fence else ""
+        pieces.append(_piece(part, start, len(part), reopen, cut=False))
+    return pieces
+
+
+def _piece(text: str, start: int, end: int, reopen: str, *, cut: bool) -> str:
+    """``text[start:end]`` as a message: a code block left open where it was ``cut`` closes, and one
+    the previous piece left open (its opening line, ``reopen``) opens again."""
+    body = text[start:end]
+    body = (body.lstrip("\n") if reopen else body.lstrip() if start else body).rstrip()
+    if not body:
+        return ""
+    fence = _open_fence(text[:end]) if cut else None
+    return (f"{reopen}\n{body}" if reopen else body) + (f"\n{fence[0]}" if fence else "")

@@ -47,6 +47,7 @@ def start_pairing(adapter, **kw):
     """What `hermes aleph pair` does, with the gateway picking it up at once instead of on its poll."""
     secret, expires = adapter.store.new_pairing(**kw)
     adapter._pending = (secret, expires)
+    adapter._local_changes += 1  # as complete_pairing does: a device check already reading keeps off it
     return secret
 
 
