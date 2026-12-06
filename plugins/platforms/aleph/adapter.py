@@ -286,6 +286,8 @@ class _BubbleRun:
     or ``base.n``."""
     base: str
     parts: list[tuple[str, str]] = dataclasses.field(default_factory=list)  # (message id, text)
+    streamed: list[str] = dataclasses.field(default_factory=list)  # its parts as of the latest frame
+    cuts: list[tuple[int, str]] = dataclasses.field(default_factory=list)  # see ``bubbles.cut``
 
     @property
     def wire_id(self) -> str:
@@ -1042,6 +1044,7 @@ class AlephAdapter(BasePlatformAdapter):
             if quoted is not None:
                 payload["reply_to"] = quoted
             payload["created_at"] = now_iso()
+            await self._cut_reply(chat)
             event = await self._log("message.new", payload, message={
                 "id": message_id, "sender": "user", "kind": "text", "text": text, "attachments": attachments})
             await self._dispatch_user_message(chat, message_id, text, attachments, reply_to, location)
@@ -1371,7 +1374,7 @@ class AlephAdapter(BasePlatformAdapter):
         ack, "stopped") comes marked interim, as kind "system", and leaves the draft alone."""
         run = self._bubbles.pop(chat, None)
         logged = run.parts if run is not None else []
-        parts = bubbles.split(text)
+        parts = [part for part in bubbles.cut(bubbles.split(text), run.cuts if run is not None else []) if part]
         for (message_id, was), now in zip(logged, parts):
             if was != now:
                 await self._log("message.edit", {"chat": chat, "id": message_id, "text": now})
@@ -1406,8 +1409,9 @@ class AlephAdapter(BasePlatformAdapter):
         return last_id
 
     async def _log_agent_message(self, chat: str, text: str, attachments: list[dict[str, Any]], *,
-                                 kind: str = "text", extra: Optional[dict[str, Any]] = None) -> str:
-        message_id = str(uuid.uuid4())
+                                 kind: str = "text", extra: Optional[dict[str, Any]] = None,
+                                 message_id: Optional[str] = None) -> str:
+        message_id = message_id or str(uuid.uuid4())
         payload: dict[str, Any] = {"chat": chat, "id": message_id, "sender": "agent", "text": text,
                                    "attachments": self._with_links(attachments), "created_at": now_iso()}
         if kind != "text":
@@ -1469,27 +1473,45 @@ class AlephAdapter(BasePlatformAdapter):
             run = self._bubbles[chat] = _BubbleRun(base)
         # A segment after a tool call opens with blank lines the final message does not have.
         closed, writing = bubbles.split_streaming(content or "")
+        run.streamed = [*closed, writing] if writing else closed
+        pieces = bubbles.cut(run.streamed, run.cuts)
+        done, tip = (pieces[:-1], pieces[-1]) if writing else (pieces, "")
         try:
-            for part in closed[len(run.parts):]:
-                wire_id = run.wire_id
-                open_draft = self._open_draft.get(chat)
-                extra = {"draft_id": wire_id} if open_draft is not None and open_draft[0] == wire_id else {}
-                if extra:
-                    self._open_draft.pop(chat)
-                    self._end_draft(wire_id)
-                run.parts.append((await self._log_agent_message(chat, part, [], extra=extra), part))
+            await self._log_parts(chat, run, done)
         except Exception as exc:
             logger.error("Aleph: logging a reply's part failed: %s", exc)
             return SendResult(success=False, error=str(exc))
-        if not writing:
+        if not tip:
             return SendResult(success=True)
         wire_id = run.wire_id
         previous = self._open_draft.get(chat)
         if previous is not None and previous[0] != wire_id:
             self._live("draft.clear", {"chat": chat, "draft_id": previous[0]})
-        self._open_draft[chat] = (wire_id, writing)
-        self._live("draft", {"chat": chat, "draft_id": wire_id, "text": writing})
+        self._open_draft[chat] = (wire_id, tip)
+        self._live("draft", {"chat": chat, "draft_id": wire_id, "text": tip})
         return SendResult(success=True)
+
+    async def _log_parts(self, chat: str, run: _BubbleRun, done: list[str]) -> None:
+        """Log the reply's finished parts not logged yet, the first completing the open draft. Each
+        is counted as logged before its event is written, so a frame meanwhile never logs it twice."""
+        for part in [part for part in done if part][len(run.parts):]:
+            wire_id, message_id = run.wire_id, str(uuid.uuid4())
+            open_draft = self._open_draft.get(chat)
+            extra = {"draft_id": wire_id} if open_draft is not None and open_draft[0] == wire_id else {}
+            if extra:
+                self._open_draft.pop(chat)
+                self._end_draft(wire_id)
+            run.parts.append((message_id, part))
+            await self._log_agent_message(chat, part, [], extra=extra, message_id=message_id)
+
+    async def _cut_reply(self, chat: str) -> None:
+        """The person wrote while a reply streamed: what they saw of it becomes its message now, logged
+        before theirs so it stays above it, and the reply goes on in a draft under their message."""
+        run = self._bubbles.get(chat)
+        if run is None or not run.streamed or chat not in self._open_draft:
+            return
+        run.cuts.append((len(run.streamed) - 1, run.streamed[-1]))
+        await self._log_parts(chat, run, bubbles.cut(run.streamed, run.cuts)[:-1])
 
     async def abandon_open_draft(self, chat_id: str, content: str,
                                  metadata: Optional[dict[str, Any]] = None) -> SendResult:
