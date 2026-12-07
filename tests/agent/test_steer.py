@@ -953,3 +953,17 @@ class TestLegacyHiddenPlaceholderWireSubstitution:
         wire = agent.client.chat.completions.create.call_args.kwargs["messages"]
         wire_assistants = [m for m in wire if m.get("role") == "assistant"]
         assert wire_assistants[0]["content"] == "visible text"
+
+
+def test_a_steer_after_the_turn_ends_is_declined_so_its_caller_queues_it():
+    """The finalizer closes the turn and hands its leftover steers to the next turn; a steer accepted
+    after that would reach no one, as a message sent the moment a reply finished once did not."""
+    from agent.interrupt_control import close_turn, open_turn
+    agent = _bare_agent()
+    open_turn(agent)
+    assert agent.steer("before the end") is True
+    close_turn(agent)
+    assert agent.steer("just after the end") is False
+    assert agent._drain_leftover_steer() == "before the end"
+    open_turn(agent)
+    assert agent.steer("in the next turn") is True

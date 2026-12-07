@@ -165,8 +165,9 @@ def open_turn(agent) -> None:
 def close_turn(agent) -> None:
     """The turn on ``agent`` has ended. An interrupt aimed at it is cleared, and one that comes later is
     declined until the next turn opens: a cached agent's next turn (often the very message that sent the
-    interrupt, queued behind this one) must never inherit it. Closing and the decline in ``interrupt``
-    share one lock, so no interrupt lands between them."""
+    interrupt, queued behind this one) must never inherit it. A steer that comes later is declined too, so
+    its caller queues it. Closing and the declines in ``interrupt`` and ``steer`` share one lock, so
+    nothing lands between them."""
     with _ic_lock(agent, "_pending_redirect_lock"):
         agent._turn_closed = True
     agent.clear_interrupt()
@@ -329,13 +330,19 @@ class InterruptControlMixin:
 
     def steer(self, text: str, *, ticket=None) -> bool:
         """Queue user text for delivery as its own user row after the current tool batch finishes (no
-        interrupt); multiple calls concatenate with newlines. Returns False for empty text. ``ticket``
-        names the submission, so ``withdraw_steer`` can settle exactly it, whatever text others carry."""
+        interrupt); multiple calls concatenate with newlines. Returns False for empty text, and once the
+        turn has ended (see close_turn): the finalizer has already handed its leftover steers to the next
+        turn, so one buffered now would reach no one; the caller queues it as the next turn instead.
+        ``ticket`` names the submission, so ``withdraw_steer`` can settle exactly it, whatever text
+        others carry."""
         if not text or not text.strip():
             return False
         cleaned = text.strip()
-        with _ic_lock(self, "_pending_steer_lock"):
-            _set_steer_parts(self, _steer_parts(self) + [(ticket, cleaned)])
+        with _ic_lock(self, "_pending_redirect_lock"):
+            if getattr(self, "_turn_closed", False) is True:
+                return False
+            with _ic_lock(self, "_pending_steer_lock"):
+                _set_steer_parts(self, _steer_parts(self) + [(ticket, cleaned)])
         # The turn no longer ran on its own (first-task-done detection reads this off the result).
         self._turn_user_intervened = True
         return True
