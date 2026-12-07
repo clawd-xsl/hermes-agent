@@ -854,6 +854,12 @@ def finalize_turn(
     # Cleanup failures are surfaced, but the response is returned either way (#8049).
     if _cleanup_errors:
         result["cleanup_errors"] = _cleanup_errors
+    if interrupted and agent._interrupt_message:
+        result["interrupt_message"] = agent._interrupt_message
+    # Closed before the drain: a steer from here on is declined (its caller queues it), so none can
+    # land after the drain and be lost.
+    from agent.interrupt_control import close_turn
+    close_turn(agent)
     # A /steer landing after the final assistant turn has no tool batch to drain into;
     # hand it back so it becomes the next user turn instead of being lost. A gateway transfer
     # (ticketed) stays buffered: the claim's settlement returns it to its own queue place.
@@ -862,10 +868,6 @@ def finalize_turn(
         result["pending_steer"] = _leftover_steer
     agent._response_was_previewed = False
     agent._reused_response_text = None
-    if interrupted and agent._interrupt_message:
-        result["interrupt_message"] = agent._interrupt_message
-    from agent.interrupt_control import close_turn
-    close_turn(agent)
     agent._stream_callback = None  # don't leak into future calls
 
     # A voice turn's model route ends with the turn: memory sync and the background review
